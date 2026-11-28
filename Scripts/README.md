@@ -33,3 +33,12 @@ Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/inventor
 DESCRIÇÃO: Programa versão DESKTOP para inventariar sistemas LINUX full.
 
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/INVENTORYTAKER_Desktop_manual.pdf
+
+
+PROGRAMA: ipalook.sh
+
+Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/ipalook.sh
+
+DESCRIÇÃO: programa para fácil leitura das informações de saída do comando ip a no Linux.
+
+DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/IP_A_Look_Manual_Tecnico.pdf
