@@ -313,23 +313,114 @@ ui_cabecalho() {
     ui_linha ""
 }
 
-# RESUMO DA EXECUÇÃO: só no final de cada execução de cada menu, nunca na tela principal
-ui_resumo_execucao() {
-    ui_titulo_bloco "RESUMO DA EXECUÇÃO"
-    ui_linha ""
-    ui_linha_centralizada "Ambientes: LXQt  |  GNOME  |  KDE Plasma  |  Cinnamon  |  XFCE  |  MATE"
-    ui_linha_centralizada "Backup: /var/backups/muda-ambientes  |  Log: /var/log/muda-ambientes.log  |  Trava: /var/lock/muda-ambientes.lock"
-    ui_linha ""
-    ui_linha_cheia
+# Painel de saída: preserva o log original e apresenta cada mensagem em colunas.
+ui_saida_painel() {
+    local titulo="$1" largura corpo linha estado mensagem trecho
+    largura=$((UI_INNER_WIDTH + 2))
+    corpo=$((largura - 19))
+    ui_saida_borda "$largura"
+    ui_saida_vazia "$largura"
+    ui_saida_linha "AÇÃO" "$titulo" "$corpo" cabecalho
+    ui_saida_vazia "$largura"
+    ui_saida_borda "$largura"
+    ui_saida_vazia "$largura"
+    ui_saida_linha "STATUS" "INFORMAÇÃO" "$corpo" cabecalho
+    ui_saida_vazia "$largura"
+    ui_saida_borda "$largura"
+    ui_saida_vazia "$largura"
+    while IFS= read -r linha || [ -n "$linha" ]; do
+        [ -n "$linha" ] || continue
+        estado=INFO
+        mensagem=$linha
+        case "$linha" in
+            \[*\]*)
+                trecho=${linha#\[}; trecho=${trecho%%\]*}
+                case "$trecho" in
+                    'ERRO CRÍTICO') estado=ERRO;;
+                    CONFIGURAÇÃO) estado=CONFIG;;
+                    DOCUMENTAÇÃO) estado=DOC;;
+                    *) [ "${#trecho}" -gt 12 ] || estado=$trecho;;
+                esac
+                mensagem=${linha#*\]}; mensagem=${mensagem# }
+                ;;
+        esac
+        ui_saida_linha "$estado" "$mensagem" "$corpo"
+    done
+    ui_saida_vazia "$largura"
+    ui_saida_borda "$largura"
 }
 
+ui_saida_borda() {
+    local n="$1" i=0 cor
+    while [ "$i" -lt "$n" ]; do
+        case $((i * 6 / n)) in 0) cor=226;; 1|5) cor=220;; 2|4) cor=214;; *) cor=208;; esac
+        ui_cor "$cor"; printf '█' >&3; i=$((i + 1))
+    done
+    ui_reset_cor; printf '\n' >&3
+}
+
+ui_saida_vazia() {
+    ui_cor 226; printf '█' >&3; ui_reset_cor
+    printf '%*s' "$(( $1 - 2 ))" '' >&3
+    ui_cor 226; printf '█\n' >&3; ui_reset_cor
+}
+
+ui_saida_linha() {
+    local estado="$1" texto="$2" limite="$3" parte tipo="${4:-}"
+    # Neutraliza controles de terminal apenas na apresentação, não no log.
+    texto=$(printf '%s' "$texto" | tr '[:cntrl:]' ' ')
+    while :; do
+        parte=${texto:0:limite}
+        ui_cor 226; printf '█' >&3; ui_reset_cor
+        printf ' ' >&3
+        if [ -n "$estado" ]; then ui_fundo_inicio; fi
+        printf '%s%*s' "$estado" "$((12 - ${#estado}))" '' >&3
+        ui_fundo_fim
+        printf ' │ ' >&3
+        if [ "$tipo" = cabecalho ]; then
+            ui_fundo_inicio
+        else
+            ui_cor_azul
+        fi
+        printf '%s' "$parte" >&3
+        if [ "$tipo" = cabecalho ]; then
+            printf '%*s' "$((limite - ${#parte}))" '' >&3
+            ui_fundo_fim
+        else
+            ui_reset_cor
+            printf '%*s' "$((limite - ${#parte}))" '' >&3
+        fi
+        printf ' ' >&3
+        ui_cor 226; printf '█\n' >&3; ui_reset_cor
+        texto=${texto:limite}; estado=''
+        [ -n "$texto" ] || break
+    done
+}
+
+ui_executar_painel() {
+    local titulo="$1" rc
+    shift
+    # Executa no shell atual; somente a apresentação usa processo auxiliar.
+    # Aguarda o fechamento do painel antes de voltar ao menu.
+    local painel_pid
+    exec 5> >(tee -a "$LOG_FILE" | ui_saida_painel "$titulo")
+    painel_pid=$!
+    "$@" >&5 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then printf '[OK] Operação concluída.\n' >&5
+    else printf '[ERRO] Operação retornou código %s.\n' "$rc" >&5; fi
+    exec 5>&-
+    wait "$painel_pid" 2>/dev/null || true
+    return "$rc"
+}
 
 # Voltar aos menus: exibido após o resumo de cada execução
 ui_voltar_menus() {
     printf '\n' >&3
     ui_linha_cheia
     ui_linha ""
-    ui_linha_centralizada "Selecione:  [1] Voltar aos MENUS  |  [0] Sair"
+    ui_linha_centralizada_destaque "Selecione:  [1] Voltar aos MENUS  |  [0] Sair"
+    ui_linha ""
     ui_linha_cheia
     printf '\n' >&3
     printf "Selecione a opção desejada [1-0]: " >&3
@@ -419,20 +510,20 @@ detectar_gerenciador() {
     case " $id $like " in *' ubuntu '*|*' debian '*) expected=apt;; *' arch '*|*' manjaro '*) expected=pacman;; *' fedora '*|*' rhel '*|*' centos '*) expected=rpm;; *' slackware '*) expected=slackware;; *) echo '[ERRO] Família não reconhecida.'; return 1;; esac
     case "$expected" in
         apt) command -v apt-get >/dev/null && command -v dpkg-query >/dev/null && [ -f /var/lib/dpkg/status ] || return 1; PKG_MGR=apt;;
-        rpm) command -v rpm >/dev/null && rpm -q rpm >/dev/null 2>&1 || return 1; if command -v dnf >/dev/null; then PKG_MGR=dnf; elif command -v yum >/dev/null; then PKG_MGR=yum; else return 1; fi;;
+        rpm) if command -v dnf >/dev/null; then PKG_MGR=dnf; elif command -v dnf5 >/dev/null; then PKG_MGR=dnf5; elif command -v yum >/dev/null; then PKG_MGR=yum; elif command -v rpm >/dev/null; then PKG_MGR=rpm; else return 1; fi;;
         pacman) command -v pacman >/dev/null && pacman -Q pacman >/dev/null 2>&1 || return 1; PKG_MGR=pacman;;
         slackware) command -v slackpkg >/dev/null && [ -d /var/log/packages ] || return 1; PKG_MGR=slackware;;
     esac
     DISTRO_ID=$id; DISTRO_VERSION=${version:-desconhecida}; echo "[OK] $DISTRO_ID $DISTRO_VERSION / $PKG_MGR"
 }
 pacote_instalado() {
-    case "$PKG_MGR" in apt) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -qx 'install ok installed';; dnf|yum) rpm -q "$1" >/dev/null 2>&1;; pacman) pacman -Q "$1" >/dev/null 2>&1;; slackware) local f; for f in /var/log/packages/"$1"-*; do [ -f "$f" ] || continue; [ "$(basename "$f" | sed -E 's/-[^-]+-[^-]+-[^-]+$//')" = "$1" ] && return 0; done; return 1;; esac
+    case "$PKG_MGR" in apt) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -qx 'install ok installed';; dnf|dnf5|yum|rpm) if command -v rpm >/dev/null; then rpm -q "$1" >/dev/null 2>&1; else "$PKG_MGR" -q list installed "$1" >/dev/null 2>&1; fi;; pacman) pacman -Q "$1" >/dev/null 2>&1;; slackware) local f; for f in /var/log/packages/"$1"-*; do [ -f "$f" ] || continue; [ "$(basename "$f" | sed -E 's/-[^-]+-[^-]+-[^-]+$//')" = "$1" ] && return 0; done; return 1;; esac
 }
 repositorio_tem() {
-    case "$PKG_MGR" in apt) LC_ALL=C apt-cache policy "$1" | grep -Eq 'Candidate: [^ (]';; dnf|yum) "$PKG_MGR" -q list available "$1" >/dev/null 2>&1;; pacman) pacman -Si "$1" >/dev/null 2>&1;; slackware) [ -r /var/lib/slackpkg/pkglist ] && awk -v p="$1" '$2==p {ok=1} END {exit !ok}' /var/lib/slackpkg/pkglist;; esac
+    case "$PKG_MGR" in apt) LC_ALL=C apt-cache policy "$1" | grep -Eq 'Candidate: [^ (]';; dnf|dnf5|yum) "$PKG_MGR" -q list available "$1" >/dev/null 2>&1;; pacman) pacman -Si "$1" >/dev/null 2>&1;; slackware) [ -r /var/lib/slackpkg/pkglist ] && awk -v p="$1" '$2==p {ok=1} END {exit !ok}' /var/lib/slackpkg/pkglist;; esac
 }
 atualizar_indices() {
-    case "$PKG_MGR" in apt) apt-get update;; dnf|yum) "$PKG_MGR" makecache;; pacman) echo '[INFO] Usando índices locais; não será feita atualização parcial do Arch.'; return 0;; slackware) slackpkg -batch=on update;; esac
+    case "$PKG_MGR" in apt) apt-get update;; dnf|dnf5|yum) "$PKG_MGR" makecache;; rpm) echo "[AVISO] RPM não resolve dependências nem consulta repositórios; DNF ou YUM necessário para instalar."; return 1;; pacman) echo '[INFO] Usando índices locais; não será feita atualização parcial do Arch.'; return 0;; slackware) slackpkg -batch=on update;; esac
 }
 # Cada argumento é um requisito; alternativas separadas por |.
 resolver() {
@@ -453,7 +544,8 @@ instalar_requisitos() {
     [ "${#PENDENTES[@]}" -gt 0 ] || return 0
     case "$PKG_MGR" in
         apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PENDENTES[@]}" || return 1;;
-        dnf|yum) "$PKG_MGR" install -y "${PENDENTES[@]}" || return 1;;
+        dnf|dnf5|yum) "$PKG_MGR" install -y "${PENDENTES[@]}" || return 1;;
+        rpm) echo "[ERRO] Instalação requer DNF ou YUM para resolver dependências."; return 1;;
         pacman) pacman -S --needed --noconfirm "${PENDENTES[@]}" || return 1;;
         slackware) slackpkg -batch=on -default_answer=y install "${PENDENTES[@]}" || return 1;;
     esac
@@ -506,18 +598,43 @@ trocar_dm_oficial() {
 # Não excluir sessões distintas apenas porque têm o mesmo nome.
 limpar_sessoes_duplicadas() {
     local dir f alvo backup
-    backup=$(mktemp -d /var/backups/sessoes-duplicadas.XXXXXXXX) || return 1
+    local verificadas=0 duplicadas=0 removidas=0 falhas=0 diretorios=0
+    backup=$(mktemp -d /var/backups/sessoes-duplicadas.XXXXXXXX) || { echo '[ERRO] Falha ao criar backup.'; return 1; }
     chmod 700 "$backup" || return 1
     for dir in /usr/share/xsessions /usr/share/wayland-sessions; do
-        [ -d "$dir" ] || continue
-        cp -a "$dir" "$backup/" || return 1
+        if [ ! -d "$dir" ]; then printf '[INFO] Diretório ausente: %s\n' "$dir"; continue; fi
+        diretorios=$((diretorios + 1))
+        printf '[INFO] Verificando: %s\n' "$dir"
+        cp -a "$dir" "$backup/" || { printf '[ERRO] Falha no backup: %s\n' "$dir"; return 1; }
         for f in "$dir"/*.desktop; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            verificadas=$((verificadas + 1))
             [ -L "$f" ] || continue
             alvo=$(readlink -f "$f") || continue
-            case "$alvo" in "$dir"/*.desktop) [ -f "$alvo" ] && [ "$alvo" != "$f" ] && rm -- "$f";; esac
+            case "$alvo" in
+                "$dir"/*.desktop)
+                    if [ -f "$alvo" ] && [ "$alvo" != "$f" ]; then
+                        duplicadas=$((duplicadas + 1))
+                        if rm -- "$f"; then
+                            removidas=$((removidas + 1))
+                            printf '[OK] Duplicata removida: %s -> %s\n' "$f" "$alvo"
+                        else
+                            falhas=$((falhas + 1))
+                            printf '[ERRO] Falha ao remover: %s\n' "$f"
+                        fi
+                    fi;;
+            esac
         done
     done
-    echo "[OK] Backup das sessões: $backup"
+    printf '[INFO] Diretórios verificados: %s\n' "$diretorios"
+    printf '[INFO] Sessões verificadas: %s\n' "$verificadas"
+    printf '[INFO] Duplicidades encontradas: %s\n' "$duplicadas"
+    printf '[INFO] Duplicidades removidas: %s\n' "$removidas"
+    printf '[INFO] Falhas de remoção: %s\n' "$falhas"
+    if [ "$diretorios" -eq 0 ]; then echo '[AVISO] Nenhum diretório de sessões encontrado.'
+    elif [ "$duplicadas" -eq 0 ]; then echo '[INFO] Nenhuma duplicidade elegível para remoção.'; fi
+    printf '[OK] Backup das sessões: %s\n' "$backup"
+    [ "$falhas" -eq 0 ]
 }
 executar_ambiente() {
     local ambiente=$1 dm=lightdm sessao='' f bin unit fragment init=systemd
@@ -525,7 +642,7 @@ executar_ambiente() {
     detectar_gerenciador || return 1
     case "$PKG_MGR" in
       apt) base=(xserver-xorg xserver-xorg-video-all xserver-xorg-input-all libgl1-mesa-dri dbus-x11 'polkitd|policykit-1');;
-      dnf|yum) base=(xorg-x11-server-Xorg xorg-x11-drv-libinput mesa-dri-drivers dbus polkit);;
+      dnf|dnf5|yum|rpm) base=(xorg-x11-server-Xorg xorg-x11-drv-libinput mesa-dri-drivers dbus polkit);;
       pacman) base=(xorg-server xf86-input-libinput mesa dbus polkit);;
       slackware) base=(xorg-server xf86-input-libinput mesa dbus polkit); init=sysv;;
     esac
@@ -549,15 +666,63 @@ executar_ambiente() {
     else
         [ -d /run/systemd/system ] || { echo '[ERRO] systemd não está ativo.'; return 1; }
     fi
+    if [ "$ambiente" = Cinnamon ] && [ "$DISTRO_ID" = fedora ]; then
+        backup_preinstalacao_completo || return 1
+        mkdir -p /var/lib/muda-ambientes || return 1
+        touch /var/lib/muda-ambientes/reboot-bloqueado || return 1
+        case "$PKG_MGR" in dnf|dnf5|yum) ;; *) echo '[ERRO] Nenhum resolvedor de dependências disponível; RPM sozinho não resolve dependências.'; return 1;; esac
+        local requisito falhas=0
+        # O grupo oficial inclui os componentes e dependências do ambiente.
+        "$PKG_MGR" -y install @cinnamon-desktop-environment || echo '[AVISO] Grupo indisponível; prosseguindo por pacote.'
+        for requisito in "${base[@]}" "${desktop[@]}" "${login[@]}"; do
+            instalar_requisitos "$requisito" || { echo "[AVISO] Tentando novamente: $requisito"; "$PKG_MGR" --refresh -y install "${requisito%%|*}" || true; }
+            resolver "$requisito" && [ "${#PENDENTES[@]}" -eq 0 ] || { falhas=$((falhas+1)); echo "[ERRO] Dependência pendente: $requisito"; }
+        done
+        # Reparar somente quando os arquivos oficiais estiverem ausentes.
+        if [ ! -r /usr/share/xsessions/cinnamon.desktop ] || ! command -v cinnamon-session-cinnamon >/dev/null; then
+            "$PKG_MGR" -y reinstall cinnamon || echo '[AVISO] Não foi possível reparar o pacote cinnamon.'
+        fi
+        if ! command -v cinnamon-session >/dev/null; then
+            "$PKG_MGR" -y reinstall cinnamon-session || echo '[AVISO] Não foi possível reparar cinnamon-session.'
+        fi
+        [ "$falhas" -eq 0 ] || return 1
+    else
     # Pré-resolução de todos os requisitos antes de alterar configurações.
     if ! resolver "${base[@]}" "${desktop[@]}" "${login[@]}"; then atualizar_indices || return 1; resolver "${base[@]}" "${desktop[@]}" "${login[@]}" || return 1; fi
     backup_preinstalacao_completo || return 1
     mkdir -p /var/lib/muda-ambientes || return 1
     touch /var/lib/muda-ambientes/reboot-bloqueado || return 1
     instalar_requisitos "${base[@]}" "${desktop[@]}" "${login[@]}" || return 1
+    fi
     case "$ambiente" in LXQt) bin=startlxqt;; GNOME) bin=gnome-session;; KDE) bin=startplasma-x11;; Cinnamon) bin=cinnamon-session;; XFCE) bin=xfce4-session;; MATE) bin=mate-session;; esac
     command -v "$bin" >/dev/null || { echo "[ERRO] Executável ausente: $bin"; return 1; }
+    if [ "$ambiente" = Cinnamon ]; then
+        # A entrada oficial pode iniciar por env, dbus-run-session ou caminho absoluto.
+        local entrada comando
+        for f in /usr/share/xsessions/cinnamon.desktop /usr/share/xsessions/cinnamon2d.desktop; do
+            [ -r "$f" ] || continue
+            entrada=$(sed -n 's/^[[:space:]]*Exec[[:space:]]*=[[:space:]]*//p' "$f" | head -1)
+            for comando in cinnamon-session-cinnamon cinnamon-session-cinnamon2d cinnamon-session cinnamon-launcher; do
+                command -v "$comando" >/dev/null || continue
+                if printf '%s\n' "$entrada" | grep -Eq "(^|[[:space:]/\"])${comando}([[:space:]\"]|$)"; then
+                    sessao=$(basename "$f" .desktop)
+                    echo "[OK] Sessão Cinnamon X11: $f"
+                    echo "[INFO] Exec: $entrada"
+                    break 2
+                fi
+            done
+            echo "[AVISO] Entrada Cinnamon não reconhecida: $f / $entrada"
+        done
+        if [ -z "$sessao" ] && [ -r /usr/share/wayland-sessions/cinnamon-wayland.desktop ]; then
+            echo '[AVISO] Sessão Wayland encontrada; LightDM exige sessão X11 nesta configuração.'
+        fi
+        if [ -z "$sessao" ]; then
+            echo '[INFO] Conferindo arquivos instalados do Cinnamon.'
+            if command -v rpm >/dev/null; then rpm -V cinnamon cinnamon-session 2>&1 || true; fi
+        fi
+    fi
     for f in /usr/share/xsessions/*.desktop; do
+        [ -z "$sessao" ] || break
         [ -f "$f" ] || continue
         if grep -Eq "^Exec=([^ ]*/)?($bin|$( [ "$ambiente" = XFCE ] && echo startxfce4 || echo "$bin" ))([[:space:]]|$)" "$f"; then sessao=$(basename "$f" .desktop); break; fi
     done
@@ -595,11 +760,6 @@ executar_mate_independente() { executar_ambiente MATE; }
 backup_preinstalacao_completo() {
     local _silencioso=0
     [ "${1:-}" = "silencioso" ] && _silencioso=1
-    if [ "$_silencioso" -eq 0 ]; then
-        ui_linha_cheia
-        ui_linha_centralizada " [EXECUÇÃO] BACKUP PRÉ-INSTALAÇÃO COMPLETO"
-        ui_linha_cheia
-    fi
     local backup_base="/var/backups/muda-ambientes"
     local backup_dir="${backup_base}/completo-$(date +%Y%m%d-%H%M%S)"
     local caminho destino gerenciador
@@ -650,9 +810,6 @@ backup_automatico_silencioso() {
 }
 
 rollback_offline() {
-    ui_linha_cheia
-    ui_linha_centralizada " [EXECUÇÃO] ROLLBACK DO AMBIENTE SEM INTERNET"
-    ui_linha_cheia
     local backup_base="/var/backups/muda-ambientes"
     local backup_dir=""
     if [ -f "$backup_base/ultimo-backup.txt" ]; then backup_dir=$(cat "$backup_base/ultimo-backup.txt" 2>/dev/null); fi
@@ -781,65 +938,55 @@ while true; do
     printf '\n' >&3
     printf "Selecione a opção desejada [0-12]: " >&3
     read -r opcao || exit 0
+    printf '\n' >&3
 
     case "$opcao" in
         1)
-            executar_lxqt_independente
-            ui_resumo_execucao
+            ui_executar_painel "Trocar para LXQt" executar_lxqt_independente
             ui_voltar_menus
             ;;
         2)
-            executar_gnome_independente
-            ui_resumo_execucao
+            ui_executar_painel "Trocar para GNOME" executar_gnome_independente
             ui_voltar_menus
             ;;
         3)
-            executar_kde_independente
-            ui_resumo_execucao
+            ui_executar_painel "Trocar para KDE Plasma" executar_kde_independente
             ui_voltar_menus
             ;;
         4)
-            executar_cinnamon_independente
-            ui_resumo_execucao
+            ui_executar_painel "Trocar para Cinnamon" executar_cinnamon_independente
             ui_voltar_menus
             ;;
         5)
-            executar_xfce_independente
-            ui_resumo_execucao
+            ui_executar_painel "Trocar para XFCE" executar_xfce_independente
             ui_voltar_menus
             ;;
         6)
-            executar_mate_independente
-            ui_resumo_execucao
+            ui_executar_painel "Trocar para MATE" executar_mate_independente
             ui_voltar_menus
             ;;
         7)
-            limpar_sessoes_duplicadas
-            ui_resumo_execucao
+            ui_executar_painel "Corrigir Duplicadas" limpar_sessoes_duplicadas
             ui_voltar_menus
             ;;
         8)
-            backup_preinstalacao_completo
-            ui_resumo_execucao
+            ui_executar_painel "Backup pré-instalação" backup_preinstalacao_completo
             ui_voltar_menus
             ;;
         9)
-            rollback_offline
-            ui_resumo_execucao
+            ui_executar_painel "Rollback sem internet" rollback_offline
             ui_voltar_menus
             ;;
         10)
-            varrer_ferramentas
-            ui_resumo_execucao
+            ui_executar_painel "Varredura pré-execução" varrer_ferramentas
             ui_voltar_menus
             ;;
         11)
-            executar_reboot
-            ui_resumo_execucao
+            ui_executar_painel "Reboot do Sistema" executar_reboot
             ui_voltar_menus
             ;;
         12)
-            abrir_documentacao
+            ui_executar_painel "Documentação" abrir_documentacao
             ;;
         0)
             echo "[ENCERRANDO] Até logo!"
@@ -850,5 +997,3 @@ while true; do
             ;;
     esac
 done
-
-
