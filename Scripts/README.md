@@ -51,5 +51,3 @@ Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/rdpvm.sh
 DESCRIÇÃO: programa para preparação de ambientes Linux para acesso via RDP às VMs Linux.
 
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/RDP-VM_Manager_Manual.pdf
-
-DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/IP_A_Look_Manual_Tecnico.pdf
