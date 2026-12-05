@@ -3,7 +3,9 @@ Repositório de programas Linux.
 Estrutura:
 
 Documentação - Pasta com as DOCs dos programas da pasta Scripts.
+
 Gerenciamento - Pasta com scripts de gerenciamento de ambientes.
+
 Scripts - Pasta com scripts livres para instalação dos programas ambiente LINUX
 
 Quanto a compatibilidade dos scripts, todos os scripts visam ser compatíveis em multidistros automaticamente!
