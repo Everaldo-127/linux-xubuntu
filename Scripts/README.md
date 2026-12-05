@@ -1,8 +1,6 @@
-*****************************
-********* PROGRAMAS *********
-*****************************
+## PROGRAMAS para automação, gerenciamento e administração de ambientes Linux.
 
-PROGRAMA: gitmenucli.sh
+**PROGRAMA: gitmenucli.sh**
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/gitmenucli.sh
 
@@ -10,7 +8,7 @@ DESCRIÇÃO: Programa para gerenciamento dos arquivos do GIT e GITHUB via MENUs 
 
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/GITMENU-CLI-Documenta%C3%A7%C3%A3o.pdf
 
-PROGRAMA: muda-amb.sh
+**PROGRAMA: muda-amb.sh**
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/muda-amb.sh
 
@@ -18,7 +16,7 @@ DESCRIÇÃO: Programa para mudança de ambientes gráficos de forma automática,
 
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/MUDA-AMB_Manual_Atualizado.pdf
 
-PROGRAMA: inventorytaker.sh
+**PROGRAMA: inventorytaker.sh**
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/inventorytaker.sh
 
@@ -26,7 +24,7 @@ DESCRIÇÃO: Programa inventariador de máquinas com sistemas Linux.
 
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/Manual_Inventorytaker.pdf
 
-PROGRAMA: inventorydesk.sh
+**PROGRAMA: inventorydesk.sh**
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/inventorydesk.sh
 
@@ -35,7 +33,7 @@ DESCRIÇÃO: Programa versão DESKTOP para inventariar sistemas LINUX full.
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/INVENTORYTAKER_Desktop_manual.pdf
 
 
-PROGRAMA: ipalook.sh
+**PROGRAMA: ipalook.sh**
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/ipalook.sh
 
@@ -44,7 +42,7 @@ DESCRIÇÃO: programa para fácil leitura das informações de saída do comando
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/IP_A_Look_Manual_Tecnico.pdf
 
 
-PROGRAMA: rdpvm.sh
+**PROGRAMA: rdpvm.sh**
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/rdpvm.sh
 
@@ -53,7 +51,7 @@ DESCRIÇÃO: programa para preparação de ambientes Linux para acesso via RDP �
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/RDP-VM_Manager_Manual.pdf
 
 
-PROGRAMA: muda-amb-desk.sh
+**PROGRAMA: muda-amb-desk.sh**
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/muda-amb-desk.sh
 
