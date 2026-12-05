@@ -51,3 +51,12 @@ Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/rdpvm.sh
 DESCRIÇÃO: programa para preparação de ambientes Linux para acesso via RDP às VMs Linux.
 
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/RDP-VM_Manager_Manual.pdf
+
+
+PROGRAMA: muda-amb-desk.sh
+
+Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/muda-amb-desk.sh
+
+DESCRIÇÃO: programa DESKTOP LINUX feito para mudança de ambientes gráficos de modo seguro.
+
+DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/MUDA-AMB-Desktop-Manual.pdf
