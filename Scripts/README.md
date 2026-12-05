@@ -1,4 +1,4 @@
-## PROGRAMAS para automação, gerenciamento e administração de ambientes Linux.
+# PROGRAMAS para automação, gerenciamento e administração de ambientes Linux.
 
 **PROGRAMA: gitmenucli.sh**
 
