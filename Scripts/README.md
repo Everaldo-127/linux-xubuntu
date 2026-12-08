@@ -58,3 +58,14 @@ Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/muda-amb
 DESCRIÇÃO: programa DESKTOP LINUX feito para mudança de ambientes gráficos de modo seguro.
 
 DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/MUDA-AMB-Desktop-Manual.pdf
+
+
+**PROGRAMA: pdfeasy.sh**
+
+Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/pdfeasy.sh
+
+DESCRIÇÃO: programa para manipulação de arquivos .pdf.
+
+DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/Guia-PDF-Easy.pdf
+
+DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/MUDA-AMB-Desktop-Manual.pdf
