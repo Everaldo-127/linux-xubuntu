@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PDF Easy v7.2.0 - Everaldo Costa Silva - MIT
+# PDF Easy v1.0.0 - Everaldo Costa Silva - MIT
 # Padrao: Desktop / Area de trabalho -> PASTA-MENU<N> / YYYY-MM-DD-HHMMSS / arquivos
 set -uo pipefail
 export LC_ALL=C.UTF-8 2>/dev/null || export LC_ALL=en_US.UTF-8 2>/dev/null || true
