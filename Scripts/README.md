@@ -68,4 +68,11 @@ DESCRIÇÃO: programa para manipulação de arquivos .pdf.
 
 DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/Guia-PDF-Easy.pdf
 
-DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/MUDA-AMB-Desktop-Manual.pdf
+
+**PROGRAMA: pdfdesktop.sh**
+
+Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/pdfdesktop.sh
+
+DESCRIÇÃO: programa DESKTOP LINUX para manipulaçaõ de arquivos PDFs.
+
+DOC: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/PDF-Easy-Desktop-Manual.pdf
