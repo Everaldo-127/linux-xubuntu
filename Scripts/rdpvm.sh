@@ -150,13 +150,7 @@ if [[ ${1:-} == --preview ]]; then menu; title 'RESUMO'; label 'Programa' 'XRDP'
 if (( EUID == 0 )); then printf '%s\n' 'Execute como usuário comum; o programa solicitará sudo.'; exit 1; fi
 command -v sudo >/dev/null || { printf '%s\n' 'sudo ausente: autorização administrativa necessária.'; exit 1; }
 sudo -v || exit 1
-# Bloqueio global antes de qualquer instalação; flock mantém o descritor aberto.
-if command -v flock >/dev/null; then
-    exec 8< /etc/os-release || exit 1
-    flock -n 8 || { printf "%s\n" "Outra execução está ativa."; exit 1; }
-else
-    printf "%s\n" "flock ausente: instale o utilitário de bloqueio da distribuição antes de executar alterações administrativas."; exit 1
-fi
+# Sem locks adicionais do programa; gerenciadores mantêm seus locks transacionais.
 for bootstrap in mkdir mktemp date sleep; do command -v "$bootstrap" >/dev/null || { printf "Ferramenta de inicialização ausente: %s\n" "$bootstrap"; exit 1; }; done
 DESK=; if command -v xdg-user-dir >/dev/null; then DESK=$(xdg-user-dir DESKTOP 2>/dev/null); fi; [[ $DESK == "$HOME/"* && $DESK != "$HOME/" ]] || DESK="$HOME/Desktop"
 DIR="$DESK/LOG-RDP"; [[ ! -L $DIR ]] || exit 1; mkdir -p -- "$DIR" || exit 1; [[ -O $DIR && ! -L $DIR ]] || exit 1
@@ -175,9 +169,172 @@ new_log(){
 }
 PREP=$(new_log "Preparação do ambiente") || exit 1
 LOG=$PREP; M=; DIST=; INIT=; FAIL=0
-log(){ printf '%s\n' "$*" >> "$LOG"; }
-run(){ local rc=0; "$@" >> "$LOG" 2>&1 || rc=$?; if ((rc)); then log "[ERRO] Comando ${1##*/}: código $rc"; fi; return "$rc"; }
-progress(){ local p=$1; ui_printf '\rPreparando ambiente [%s%s] %3d%%' "$(repeat '█' "$((p/5))")" "$(repeat '░' "$((20-p/5))")" "$p"; }
+# Painel contínuo: a apresentação nunca altera o retorno do comando.
+PANEL_ACTIVE=0; PANEL_TOTAL=0; PANEL_STEP=0
+panel_line(){
+    if ((PANEL_ACTIVE)); then row "$1" >&2; else printf '%s\n' "$1" >&2; fi
+}
+panel_read(){
+    local line rc pending= started=$SECONDS heartbeat=${1:-0}
+    while :; do
+        line=
+        if ((heartbeat && PANEL_ACTIVE)); then
+            IFS= read -r -t 5 line; rc=$?
+        else
+            IFS= read -r line; rc=$?
+        fi
+        if ((rc==0)); then
+            [[ -z $pending$line ]] || panel_line "$pending$line"
+            pending=
+        elif ((rc>128)); then
+            pending=$pending$line
+            panel_line "Em execução... $((SECONDS-started))s decorridos"
+        else
+            [[ -z $pending$line ]] || panel_line "$pending$line"
+            break
+        fi
+    done
+    return 0
+}
+panel_stream(){
+    # Gerenciadores usam CR em barras de download: cada atualização ocupa
+    # uma linha; a borda nunca é sobrescrita.
+    if command -v tr >/dev/null; then
+        tr '\r' '\n' | panel_read "${1:-0}"
+    else
+        panel_read "${1:-0}"
+    fi
+    return 0
+}
+panel_begin(){
+    PANEL_ACTIVE=1; PANEL_STEP=0; PANEL_TOTAL=$2
+    edge >&2; title "$1" >&2; row '' >&2
+}
+log(){
+    printf '%s\n' "$*" >> "$LOG"
+    printf '%s\n' "$*" | panel_stream
+}
+run(){
+    local rc=0
+    local -a status
+    log "Executando: $*"
+    if command -v tee >/dev/null; then
+        "$@" 2>&1 | tee -a "$LOG" | panel_stream 1
+        status=("${PIPESTATUS[@]}")
+        rc=${status[0]}
+        if ((${status[1]:-0})); then panel_line '[ALERTA] Falha ao gravar LOG.'; fi
+    else
+        # tee normalmente faz parte do conjunto básico; não bloquear sua instalação.
+        "$@" 2>&1 | panel_stream 1
+        status=("${PIPESTATUS[@]}"); rc=${status[0]}
+        log '[ALERTA] tee indisponível; saída exibida diretamente.'
+    fi
+    if ((rc)); then log "[ERRO] Comando ${1##*/}: código $rc"; fi
+    return "$rc"
+}
+stage_bar(){
+    local p=$1 desc=$2 filled slots=20
+    ((W>=60)) || slots=8
+    filled=$((p*slots/100))
+    if ((ASCII_MODE)); then
+        panel_line "$(printf '[%s%s] %3d%% | %s' "$(repeat '#' "$filled")" "$(repeat '-' "$((slots-filled))")" "$p" "$desc")"
+    else
+        panel_line "$(printf '[%s%s] %3d%% | %s' "$(repeat '█' "$filled")" "$(repeat '░' "$((slots-filled))")" "$p" "$desc")"
+    fi
+}
+stage(){
+    local p=$1 description=$2
+    if ((PANEL_ACTIVE && PANEL_TOTAL>0)); then
+        PANEL_STEP=$((PANEL_STEP+1))
+        ((PANEL_STEP<=PANEL_TOTAL)) || PANEL_STEP=$PANEL_TOTAL
+        p=$(((PANEL_STEP-1)*100/PANEL_TOTAL))
+        stage_bar "$p" "ETAPA $PANEL_STEP/$PANEL_TOTAL - $description"
+    else
+        stage_bar "$p" "$description"
+    fi
+}
+panel_finish(){
+    local rc=$1 description=$2 p=0
+    if ((rc==0 && PANEL_STEP==PANEL_TOTAL)); then
+        stage_bar 100 "$description - SUCESSO"
+    elif ((rc==0)); then
+        if ((PANEL_TOTAL>0)); then p=$((PANEL_STEP*100/PANEL_TOTAL)); fi
+        stage_bar "$p" "$description - EXECUÇÃO ENCERRADA"
+    else
+        if ((PANEL_TOTAL>0 && PANEL_STEP>0)); then p=$(((PANEL_STEP-1)*100/PANEL_TOTAL)); fi
+        stage_bar "$p" "$description - PENDÊNCIAS (código $rc)"
+        panel_line 'Etapas não concluídas não são contabilizadas como sucesso.'
+    fi
+    if ((PANEL_ACTIVE)); then row '' >&2; edge >&2; fi
+    PANEL_ACTIVE=0; PANEL_TOTAL=0; PANEL_STEP=0
+}
+progress(){ stage "$1" 'Preparando ambiente'; }
+live_err(){ if command -v tee >/dev/null; then tee -a "$LOG" | panel_stream; else panel_stream; fi; }
+# Pacman: não contornar a proteção de transações nem apagar locks ativos.
+pacman_lock_path(){
+    local db=/var/lib/pacman
+    if command -v pacman-conf >/dev/null; then
+        db=$(pacman-conf DBPath) || return 1
+    fi
+    [[ $db == /* && -n $db ]] || return 1
+    printf '%s/db.lck\n' "${db%/}"
+}
+pacman_idle(){
+    local lock=$1 owners rc
+    command -v fuser >/dev/null && command -v pgrep >/dev/null || return 2
+    sudo -v || return 2
+    owners=$(sudo fuser "$lock" 2>&1); rc=$?
+    if ((rc==0)); then log "Lock utilizado por: $owners"; return 1; fi
+    if ((rc!=1)) || [[ -n $owners ]]; then log "[ALERTA] Não foi possível verificar o lock: $owners"; return 2; fi
+    pgrep -x 'pacman|pamac|pamac-daemon|packagekitd|yay|paru|makepkg' >/dev/null
+    rc=$?
+    case $rc in 0) return 1;; 1) return 0;; *) return 2;; esac
+}
+pacman_wait(){
+    local lock=$1 seconds=0 answer stamp now idle_rc
+    while [[ -e $lock || -L $lock ]]; do
+        if ((seconds==0)); then log "[ALERTA] Pacman: aguardando liberação de $lock"; fi
+        if ((seconds>=10 && seconds%10==0)); then
+            pacman_idle "$lock"; idle_rc=$?
+            if ((idle_rc==0)) && [[ -f $lock && ! -L $lock ]]; then
+                stamp=$(sudo stat -c '%d:%i:%Y:%s' -- "$lock") || return 1
+                log "[ALERTA] Possível lock abandonado: nenhum gerenciador ou usuário do arquivo identificado."
+                if [[ -t 0 || -t 1 ]] && [[ -r /dev/tty ]]; then
+                    panel_line 'Confirma a remoção SOMENTE do lock abandonado? Digite SIM:'
+                    IFS= read -r answer </dev/tty || return 1
+                    if [[ $answer == SIM ]]; then
+                        pacman_idle "$lock" || { log '[ALERTA] Estado mudou; lock preservado.'; return 1; }
+                        now=$(sudo stat -c '%d:%i:%Y:%s' -- "$lock") || return 1
+                        [[ $now == "$stamp" && -f $lock && ! -L $lock ]] || { log '[ALERTA] Lock mudou; preservado.'; return 1; }
+                        run sudo unlink -- "$lock" || return 1
+                        log 'Lock abandonado removido; retomando Pacman.'
+                        continue
+                    fi
+                    log '[ALERTA] Lock preservado por decisão do usuário.'
+                    return 1
+                fi
+            fi
+        fi
+        if ((seconds>=120)); then log "[ERRO] Pacman ainda ocupado após 120 segundos: $lock"; return 1; fi
+        log "Aguardando Pacman: ${seconds}s/120s"
+        sleep 5
+        seconds=$((seconds+5))
+    done
+    return 0
+}
+pacman_transaction(){
+    local lock rc attempt=0
+    lock=$(pacman_lock_path) || { log '[ERRO] DBPath do Pacman não identificado'; return 1; }
+    while ((attempt<3)); do
+        pacman_wait "$lock" || return 1
+        run sudo pacman "$@" && return 0
+        rc=$?
+        [[ -e $lock || -L $lock ]] || return "$rc"
+        attempt=$((attempt+1))
+        log "[ALERTA] Nova transação concorrente; tentativa $attempt/3"
+    done
+    return 1
+}
 # Catálogo local não comprova origem oficial: registrar esta limitação.
 # Referências dos catálogos de pacotes:
 # https://archlinux.org/packages/extra/x86_64/remmina/
@@ -187,28 +344,367 @@ progress(){ local p=$1; ui_printf '\rPreparando ambiente [%s%s] %3d%%' "$(repeat
 # https://packages.debian.org/search?keywords=rdp&suite=bookworm
 # https://github.com/void-linux/void-packages/blob/master/srcpkgs/freerdp/template
 # Consulta exata no catálogo local do gerenciador, sem adicionar fontes externas.
-available(){ case $M in apt-get) local line; while IFS= read -r line; do case $line in *Candidate:*) [[ $line != *\(none\)* ]] && return 0;; esac; done < <(LC_ALL=C apt-cache policy "$1" 2>/dev/null); return 1;; dnf|dnf5|yum) sudo "$M" -q list --available "$1" >/dev/null 2>&1;; pacman) pacman -Si "$1" >/dev/null 2>&1;; zypper) local line; while IFS= read -r line; do [[ $line != *"| $1 "* ]] || return 0; done < <(sudo zypper --non-interactive search --match-exact --type package "$1" 2>/dev/null); return 1;; apk) [[ -n $(apk search -x "$1" 2>/dev/null) ]];; xbps-install) xbps-query -R -p pkgver "$1" >/dev/null 2>&1;; emerge) [[ -d /var/db/repos/gentoo/$1 || -d /usr/portage/$1 ]] || emerge --pretend --quiet "${1}::gentoo" >/dev/null 2>&1;; slackpkg) local line; while IFS= read -r line; do [[ $line != *" $1-"[0-9]* ]] || return 0; done < <(sudo slackpkg search "$1" 2>/dev/null); return 1;; *) return 1;; esac; }
+available(){
+    local p=$1 data rc=0 line
+    case $M in
+        apt-get)
+            data=$(LC_ALL=C apt-cache policy "$p" 2> >(live_err)) || return 1
+            log "$data"
+            while IFS= read -r line; do
+                case $line in *Candidate:*) [[ $line != *\(none\)* ]] && return 0;; esac
+            done <<< "$data"; return 1;;
+        dnf|dnf5|yum) run sudo "$M" list --available "$p";;
+        pacman)
+            data=$(LC_ALL=C pacman -Si "$p" 2>&1); rc=$?
+            if ((rc==0)); then log "$data"; return 0; fi
+            if [[ $data == *"package '$p' was not found"* ]]; then
+                log "Pacote ausente no catálogo binário: $p; consultando alternativas."
+            else
+                log "[ERRO] Consulta Pacman ($p): $data"
+            fi
+            return "$rc";;
+        zypper)
+            data=$(sudo zypper --non-interactive search --match-exact --type package "$p" 2> >(live_err)) || return 1
+            log "$data"
+            while IFS= read -r line; do [[ $line != *"| $p "* ]] || return 0; done <<< "$data"; return 1;;
+        apk) data=$(apk search -x "$p" 2> >(live_err)) || return 1; [[ -n $data ]];;
+        xbps-install) run xbps-query -R -p pkgver "$p";;
+        emerge) run emerge --pretend "$p";;
+        slackpkg)
+            data=$(sudo slackpkg search "$p" 2> >(live_err)) || return 1
+            log "$data"
+            while IFS= read -r line; do [[ $line != *" $p-"[0-9]* ]] || return 0; done <<< "$data"; return 1;;
+        *) return 1;;
+    esac
+}
+
 installed(){ case $M in apt-get) [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null) == 'install ok installed' ]];; dnf|dnf5|yum|zypper) rpm -q "$1" >/dev/null 2>&1;; pacman) pacman -Q "$1" >/dev/null 2>&1;; apk) apk info -e "$1" >/dev/null 2>&1;; xbps-install) xbps-query "$1" >/dev/null 2>&1;; emerge) compgen -G "/var/db/pkg/$1-[0-9]*" >/dev/null;; slackpkg) compgen -G "/var/log/packages/$1-[0-9]*" >/dev/null;; esac; }
-install(){ case $M in apt-get) run sudo apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::AllowUnauthenticated=false install -y "$1";; dnf|dnf5|yum) run sudo "$M" --setopt=gpgcheck=1 install -y "$1";; pacman) run sudo pacman -S --needed --noconfirm "$1";; zypper) run sudo zypper --non-interactive install "$1";; apk) run sudo apk add "$1";; xbps-install) run sudo xbps-install -y "$1";; emerge) run sudo emerge --noreplace "${1}::gentoo";; slackpkg) run sudo slackpkg -batch=on -default_answer=y install "$1";; *) return 1;; esac; }
-# AUR comunitário não é executado automaticamente.
-ensure(){ local p; for p in "$@"; do if installed "$p"; then log "Preservado: $p"; return 0; fi; done; for p in "$@"; do if available "$p"; then if install "$p" && installed "$p"; then log "Instalado: $p"; return 0; fi; log "Falha na instalação: $p"; else log "Não localizado no catálogo: $p"; if [[ ( $ID_DIST == arch || $ID_DIST == manjaro ) && ( $p == xrdp || $p == xorgxrdp ) ]]; then log "[ALERTA] $p: AUR comunitário; instalação automática bloqueada"; fi; fi; done; return 1; }
+install(){ if installed "$1"; then log "Preservado: $1"; return 0; fi; case $M in apt-get) run sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::AllowUnauthenticated=false -o Binary::apt-get::APT::Keep-Downloaded-Packages=true install -y "$1";; dnf|dnf5|yum) run sudo "$M" --setopt=gpgcheck=1 --setopt=keepcache=1 install -y "$1";; pacman) pacman_transaction -S --needed --noconfirm "$1";; zypper) run sudo zypper --non-interactive install "$1";; apk) run sudo apk add "$1";; xbps-install) run sudo xbps-install -y "$1";; emerge) run sudo emerge --noreplace "$1";; slackpkg) run sudo slackpkg -batch=on -default_answer=y install "$1";; *) return 1;; esac; }
+# Fallback por gerenciador: nunca desabilitar assinaturas nem executar builds como root.
+repo_attempted=0
+repo_fallback(){
+    ((repo_attempted==0)) || return 1
+    repo_attempted=1
+    case "$ID_DIST:$M" in
+        ubuntu:apt-get)
+            if ! command -v add-apt-repository >/dev/null; then
+                if ! available software-properties-common; then run sudo apt-get update || return 1; fi
+                available software-properties-common && install software-properties-common || return 1
+            fi
+            log 'Ubuntu: habilitando Universe quando necessário.'
+            run sudo add-apt-repository -y -n universe && run sudo apt-get update;;
+        rocky:dnf*|almalinux:dnf*|rhel:dnf*|rocky:yum|almalinux:yum|rhel:yum)
+            if ! installed epel-release; then
+                if available epel-release; then
+                    log 'Habilitando EPEL pelo pacote epel-release do catálogo configurado.'
+                    install epel-release || return 1
+                else
+                    log '[ALERTA] EPEL não está disponível nas fontes confiáveis configuradas.'
+                    return 1
+                fi
+            fi
+            if [[ $ID_DIST == rocky || $ID_DIST == almalinux ]]; then
+                local extra= answer
+                case ${VERSION_DIST%%.*} in 8) extra=powertools;; 9) extra=crb;; esac
+                if [[ -n $extra ]]; then
+                    log "Verificando repositório de dependências $extra"
+                    if [[ -n $extra ]]; then
+                        if [[ $M == dnf || $M == yum ]]; then
+                            if ! run sudo "$M" config-manager --set-enabled "$extra"; then
+                                if available dnf-plugins-core; then
+                                    install dnf-plugins-core && run sudo "$M" config-manager --set-enabled "$extra" || log "[ALERTA] Não foi possível habilitar $extra"
+                                fi
+                            fi
+                        elif [[ $M == dnf5 ]]; then
+                            run sudo "$M" config-manager setopt "$extra.enabled=1" || log "[ALERTA] Não foi possível habilitar $extra"
+                        fi
+                    fi
+                fi
+            fi
+            run sudo "$M" makecache;;
+        alpine:apk)
+            local repo branch answer
+            branch=$(awk '
+              /^[[:space:]]*#/ {next}
+              /\/edge\/main([[:space:]]|$)/ {print "edge"; exit}
+              /\/v[0-9]+\.[0-9]+\/main([[:space:]]|$)/ {
+                n=split($0,a,"/"); for(i=1;i<n;i++) if(a[i] ~ /^v[0-9]+\.[0-9]+$/){print a[i];exit}
+              }' /etc/apk/repositories)
+            if [[ -z $branch ]]; then
+                branch=$(awk -F. 'NR==1 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {print "v"$1"."$2}' /etc/alpine-release)
+            fi
+            [[ $branch == edge || $branch =~ ^v[0-9]+\.[0-9]+$ ]] || return 1
+            repo="https://dl-cdn.alpinelinux.org/alpine/$branch/community"
+            if ! grep -Fxq "$repo" /etc/apk/repositories; then
+                log "Habilitando Alpine community: $repo"
+                run sudo cp -p /etc/apk/repositories "/etc/apk/repositories.rdp-backup.$(date +%s)" || return 1
+                printf '%s\n' "$repo" | sudo tee -a /etc/apk/repositories >>"$LOG" || return 1
+            fi
+            run sudo apk update;;
+        debian:apt-get) run sudo apt-get update;;
+        fedora:dnf*|fedora:yum) run sudo "$M" makecache;;
+        opensuse*:zypper) run sudo zypper --non-interactive refresh;;
+        void:xbps-install) run sudo xbps-install -S;;
+        gentoo:emerge) run sudo emerge --sync;;
+        slackware:slackpkg) run sudo slackpkg update;;
+        *) return 1;;
+    esac
+}
+aur_cache_valid(){
+    local dir=$1 p=$2 origin changes
+    [[ -d $dir && -O $dir && ! -L $dir && -d $dir/.git && ! -L $dir/.git && -f $dir/PKGBUILD && ! -L $dir/PKGBUILD ]] || return 1
+    origin=$(git -C "$dir" remote get-url origin) || return 1
+    [[ $origin == "https://aur.archlinux.org/$p.git" ]] || return 1
+    changes=$(git -C "$dir" status --porcelain --untracked-files=no) || return 1
+    [[ -z $changes ]]
+}
+aur_install(){
+    local p=$1 work= candidate pkg lock rc attempt=0 review_rc
+    [[ $M == pacman && $EUID != 0 ]] || return 1
+    case $p in xrdp|xorgxrdp|remmina|freerdp|rdesktop) ;; *) return 1;; esac
+    if ! command -v git >/dev/null || ! command -v makepkg >/dev/null || ! installed base-devel; then
+        pacman_transaction -S --needed --noconfirm git base-devel || return 1
+    fi
+    # Cache persistente por pacote; reutilizar receitas de execuções anteriores.
+    for candidate in "$DIR/aur-cache/$p" "$DIR"/aur-"$p".*/src; do
+        if aur_cache_valid "$candidate" "$p"; then work=$candidate; break; fi
+    done
+    if [[ -z $work ]]; then
+        [[ ! -L $DIR/aur-cache ]] || return 1
+        mkdir -p -- "$DIR/aur-cache" || return 1
+        [[ -O $DIR/aur-cache && ! -L $DIR/aur-cache ]] || return 1
+        work="$DIR/aur-cache/$p"
+        if [[ -e $work || -L $work ]]; then
+            log "[ERRO] Cache AUR existente não validado: $work; não será sobrescrito."
+            return 1
+        fi
+        run git clone --depth 1 "https://aur.archlinux.org/$p.git" "$work" || return 1
+        aur_cache_valid "$work" "$p" || return 1
+    else
+        log "Cache AUR reutilizado: $work"
+    fi
+    aur_build_cached "$p" "$work"
+}
+# Atualiza apenas a receita Git após falha comprovada de incompatibilidade upstream.
+aur_refresh_recipe(){
+    local p=$1 work=$2 before after
+    aur_cache_valid "$work" "$p" || return 1
+    before=$(git -C "$work" rev-parse HEAD) || return 1
+    run git -C "$work" fetch origin HEAD || return 1
+    after=$(git -C "$work" rev-parse FETCH_HEAD) || return 1
+    if [[ $before == "$after" ]]; then
+        log "[ALERTA] AUR ainda fornece a mesma receita ($before); verificando correção localizada."
+        return 1
+    fi
+    run git -C "$work" checkout --detach "$after" || return 1
+    aur_cache_valid "$work" "$p" || return 1
+    log "Receita AUR atualizada: $before -> $after; fontes e artefatos anteriores preservados."
+}
+# Correção localizada para uma incompatibilidade comprovada do XRDP 0.10.7.
+# Não altera a receita original, checksums ou verificações PGP.
+aur_fix_ulalaca(){
+    local work=$1 version output
+    [[ -r $work/.SRCINFO && -f $work/PKGBUILD && ! -L $work/PKGBUILD ]] || return 1
+    version=$(awk '$1=="pkgver" && $2=="=" {print $3; exit}' "$work/.SRCINFO")
+    [[ $version == 0.10.7 ]] || return 1
+    output=$(mktemp "$work/PKGBUILD.rdp.XXXXXXXX") || return 1
+    # Remove apenas o argumento literal Ulalaca de comandos simples conhecidos.
+    # Preserva todos os outros submódulos e rejeita construções shell complexas.
+    if ! awk '
+      {
+        line=$0
+        if (line ~ /^[[:space:]]*git[[:space:]]+submodule[[:space:]]+(init|update)[[:space:]]+[-[:alnum:]_./"\047[:space:]]+$/) {
+          count=split(line,parts,/[[:space:]]+/); out=""; hit=0; targets=0
+          for(i=1;i<=count;i++){
+            token=parts[i]; if(token=="") continue
+            if(token=="ulalaca" || token=="\"ulalaca\"" || token=="\047ulalaca\047"){hit=1;continue}
+            if(token!="git" && token!="submodule" && token!="init" && token!="update" && token !~ /^-/) targets++
+            out=out (out==""?"":" ") token
+          }
+          if(hit){n++; if(targets) print "    " out; else print "    : # RDP-VM: Ulalaca removido no XRDP 0.10.7"; next}
+        }
+        print
+      }
+      END {if(n==0) exit 1}' "$work/PKGBUILD" > "$output"; then
+        unlink "$output"; return 1
+    fi
+    if ! bash -n "$output"; then unlink "$output"; return 1; fi
+    log "Receita local alternativa: $output (somente referência obsoleta Ulalaca)"
+    printf '%s\n' "${output##*/}"
+}
+# Chave primária e subchave do mantenedor XRDP/XorgXRDP confirmadas upstream:
+# https://github.com/neutrinolabs/xorgxrdp/issues/383
+# Não importar chaves desconhecidas a partir apenas de IDs curtos.
+aur_xrdp_key_present(){
+    local keys
+    keys=$(gpg --batch --with-colons --fingerprint --fingerprint --list-keys "$1" 2> >(live_err)) || return 1
+    printf '%s\n' "$keys" | awk -F: -v primary="$1" -v subfp="$2" '
+        $1=="fpr" && $10==primary {p=1}
+        $1=="fpr" && $10==subfp {s=1}
+        END {exit !(p&&s)}'
+}
+aur_xrdp_key_recover(){
+    local p=$1 primary=61ECEABBF2BB40E3A35DF30A9F72CDBC01BF10EB
+    local sub=18AB838A907167745914871903993B4065E7193B server
+    [[ $p == xrdp || $p == xorgxrdp ]] || return 1
+    if ! command -v gpg >/dev/null; then ensure gnupg || return 1; fi
+    if aur_xrdp_key_present "$primary" "$sub"; then
+        log 'Chave e subchave XRDP já presentes no chaveiro do usuário; sem download.'
+        return 0
+    fi
+    for server in hkps://keyserver.ubuntu.com hkps://keys.openpgp.org; do
+        log "Recuperando chave pública XRDP $primary via $server"
+        if run gpg --batch --keyserver "$server" --recv-keys "$primary" && aur_xrdp_key_present "$primary" "$sub"; then
+            log 'Chave primária e impressão digital da subchave XRDP confirmadas.'
+            return 0
+        fi
+    done
+    log '[ERRO] Não foi possível obter a chave XRDP autenticada por fingerprint.'
+    return 1
+}
+aur_build_cached(){
+    local p=$1 work=$2 lock rc attempt review_rc list pkg refreshed=0 patched=0 key_recovered=0 buildlog recipe=PKGBUILD
+    local -a artifacts expected
+    log "AUR comunitário autorizado para instalação automática: $p"
+    while :; do
+        log "Etapa AUR: verificando receita e commit de $p"
+        local revision
+        revision=$(git -C "$work" rev-parse HEAD 2> >(live_err)) || { log "[ERRO] Não foi possível identificar commit AUR: $p"; return 1; }
+        log "Receita AUR: $work/PKGBUILD | commit $revision"
+        if [[ -r $work/.SRCINFO ]]; then
+            log "Metadados AUR: $(awk '$1=="pkgver" || $1=="pkgrel" {print $1"="$3}' "$work/.SRCINFO" | tr '\n' ' ')"
+        fi
+        expected=(); artifacts=()
+        log "Etapa AUR: verificando artefatos compilados de $p"
+        list=$(cd "$work" && PKGDEST="$work" makepkg -p "$recipe" --packagelist 2> >(live_err))
+        rc=$?
+        if ((rc)); then log "[ERRO] makepkg --packagelist ($p): código $rc"; return "$rc"; fi
+        [[ -n $list ]] || { log "[ERRO] makepkg não retornou artefatos para $p"; return 1; }
+        while IFS= read -r pkg; do
+            [[ $pkg == "$work/"* ]] || { log "[ERRO] Artefato fora do cache: $pkg"; return 1; }
+            expected+=("$pkg")
+            [[ -f $pkg && ! -L $pkg ]] && artifacts+=("$pkg")
+        done <<< "$list"
+        ((${#expected[@]})) || return 1
+        if ((${#artifacts[@]} == ${#expected[@]})); then
+            log "Pacotes AUR compilados reutilizados: $p (sem download ou compilação)"
+            break
+        fi
+        log "Etapa AUR: compilando $p somente porque o artefato está ausente"
+        lock=$(pacman_lock_path) || { log '[ERRO] Não foi possível identificar DBPath'; return 1; }
+        attempt=0
+        buildlog=$(mktemp "$DIR/aur-build-$p.XXXXXXXX") || return 1
+        while :; do
+            pacman_wait "$lock" || return 1
+            log "Executando: makepkg --syncdeps --noconfirm ($p)"
+            (cd "$work" && LC_ALL=C PKGDEST="$work" makepkg -p "$recipe" --syncdeps --noconfirm) 2>&1 | tee -a "$LOG" "$buildlog" | panel_stream 1
+            rc=${PIPESTATUS[0]}
+            ((rc==0)) && break
+            [[ -e $lock || -L $lock ]] || break
+            attempt=$((attempt+1))
+            ((attempt<3)) || break
+        done
+        if ((rc)); then
+            if [[ $p == xrdp || $p == xorgxrdp ]] && ((key_recovered==0)) &&
+               grep -Eqi 'unknown public key (03993B4065E7193B|9F72CDBC01BF10EB)' "$buildlog"; then
+                key_recovered=1
+                log '[ALERTA] Chave pública do mantenedor XRDP ausente; recuperação automática.'
+                if aur_xrdp_key_recover "$p"; then
+                    log 'Repetindo makepkg com as fontes em cache e validação PGP ativa.'
+                    continue
+                fi
+            fi
+            if [[ $p == xrdp ]] && grep -Eq "pathspec ['\"]ulalaca['\"] did not match" "$buildlog"; then
+                log '[ALERTA] Receita AUR referencia Ulalaca, removido no XRDP 0.10.7.'
+                if ((refreshed==0)); then
+                    refreshed=1
+                    if aur_refresh_recipe "$p" "$work"; then continue; fi
+                fi
+                if ((patched==0)); then
+                    patched=1
+                    local alternate
+                    if alternate=$(aur_fix_ulalaca "$work"); then
+                        recipe=$alternate
+                        log 'Tentando novamente com a receita local compatível; integridade das fontes continua obrigatória.'
+                        continue
+                    fi
+                fi
+                log "[ERRO] Receita AUR incompatível com upstream, sem correção localizada segura. Cache preservado em $work."
+            fi
+            log "[ERRO] Compilação AUR $p: código $rc; saída $buildlog"
+            return "$rc"
+        fi
+        artifacts=()
+        for pkg in "${expected[@]}"; do
+            [[ -f $pkg && ! -L $pkg ]] || { log "[ERRO] Artefato ausente: $pkg"; return 1; }
+            artifacts+=("$pkg")
+        done
+        break
+    done
+    log "Etapa AUR: instalando pacote compilado $p"
+    if pacman_transaction -U --noconfirm -- "${artifacts[@]}" && installed "$p"; then
+        log "Instalado: $p (AUR)"; return 0
+    fi
+    log "[ERRO] Instalação ou validação AUR falhou: $p"
+    return 1
+}
+
+fallback_install(){
+    local p=$1
+    if [[ $M == pacman ]]; then aur_install "$p"; return $?; fi
+    repo_fallback || :
+    if available "$p"; then install "$p" && installed "$p"; return $?; fi
+    case "$M" in
+        slackpkg)
+            if command -v sbopkg >/dev/null && [[ $VERSION_DIST == 15.0 ]]; then
+                log "SlackBuilds.org: instalação automática de $p pelo sbopkg configurado"
+                run sudo sbopkg -B -i "$p" && installed "$p"
+                return $?
+            fi;;
+    esac
+    log "[ALERTA] Sem fonte compatível e autorizada para $p ($ID_DIST/$M)."
+    return 1
+}
+ensure(){
+    local p
+    for p in "$@"; do
+        if installed "$p"; then log "Preservado: $p"; return 0; fi
+    done
+    for p in "$@"; do
+        if available "$p"; then
+            if install "$p" && installed "$p"; then log "Instalado: $p"; return 0; fi
+        else
+            log "Ausente no catálogo: $p; iniciando recuperação."
+        fi
+    done
+    for p in "$@"; do
+        if installed "$p"; then log "Preservado: $p"; return 0; fi
+        if fallback_install "$p" && installed "$p"; then log "Instalado: $p (fallback)"; return 0; fi
+    done
+    # Consultas de catálogo podem falhar por metadados incompletos. Para gestores
+    # nativos, permitir que o resolvedor tente a instalação diretamente.
+    if [[ $M != pacman ]]; then
+        for p in "$@"; do
+            log "Última tentativa pelo resolvedor nativo: $p"
+            if install "$p" && installed "$p"; then log "Instalado: $p"; return 0; fi
+        done
+    fi
+    log "[ERRO] Dependência não resolvida após todas as fontes compatíveis: $*"
+    return 1
+}
 # Cada candidato precisa existir no catálogo antes de ser instalado.
 # A presença do executável, e não apenas do pacote, determina o sucesso.
 require_tool(){
-    local t=$1 p attempt; shift
+    local t=$1 p; shift
     if command -v "$t" >/dev/null 2>&1; then log "Ferramenta preservada: $t"; return 0; fi
-    for attempt in 1 2; do
-        for p in "$@"; do
-            if installed "$p"; then
-                log "Pacote presente, executável ausente: $p ($t); verificar integridade/PATH"
-                continue
-            fi
-            if available "$p"; then
-                install "$p" || log "Falha na tentativa $attempt: $p"
-                hash -r
-                if command -v "$t" >/dev/null 2>&1; then log "Ferramenta validada: $t"; return 0; fi
-            fi
-        done
+    for p in "$@"; do
+        if installed "$p"; then
+            log "[ALERTA] Pacote presente, executável ausente: $p ($t); verificar integridade/PATH"
+            continue
+        fi
+        ensure "$p" || :
+        hash -r
+        if command -v "$t" >/dev/null 2>&1; then log "Ferramenta validada: $t"; return 0; fi
     done
     log "PENDÊNCIA: ferramenta indisponível: $t"
     return 1
@@ -248,9 +744,13 @@ check_tools(){
     for t in "$@"; do tool "$t" || failed=1; done
     return "$failed"
 }
-prepare(){ progress 0; DIST=; ID_DIST=; VERSION_DIST=; ID_LIKE=; M=; DIST_ORIGINAL=;
+prepare(){
+local t i=0
+local tools=(grep awk uname find tar gzip ss less xdg-open xdg-user-dir mkdir mktemp touch cat df cp unlink ln env cmp python3 date sleep stat head tail tr sort cut sed)
+panel_begin 'PREPARAÇÃO DO AMBIENTE' "$((5+${#tools[@]}))"
+stage 0 'Identificando distribuição e ambiente'; DIST=; ID_DIST=; VERSION_DIST=; ID_LIKE=; M=; DIST_ORIGINAL=;
 if [[ -r /etc/os-release ]]; then DIST=$(< /etc/os-release); elif [[ -r /usr/lib/os-release ]]; then DIST=$(< /usr/lib/os-release); fi
-log "$DIST"; progress 20
+log "$DIST"; stage 20 "Detectando gerenciador de pacotes"
 while IFS='=' read -r key val; do val=${val#\"}; val=${val%\"}; case $key in ID) ID_DIST=$val;; VERSION_ID) VERSION_DIST=$val;; ID_LIKE) ID_LIKE=$val;; esac; done <<< "$DIST"
 DIST_ORIGINAL=$ID_DIST
 local family candidates m
@@ -262,25 +762,20 @@ done
 SERVER_PKG=xrdp; XORG_PKG=xorgxrdp
 if [[ $ID_DIST == gentoo ]]; then SERVER_PKG=net-misc/xrdp; XORG_PKG=x11-drivers/xorgxrdp; fi
 log "Distribuição original: ${DIST_ORIGINAL:-desconhecida}; família: ${ID_DIST:-desconhecida}"
-if [[ -z $M ]]; then log '[ALERTA] Gerenciador não reconhecido; instalações indisponíveis.'; FAIL=1; progress 100; printf '\n'; return 1; fi
-log "Distribuição: $ID_DIST $VERSION_DIST"; log "Arquitetura: $(uname -m 2>/dev/null)"; log "Gerenciador: ${M:-indisponível}"; log "Origem oficial dos repositórios configurados: não certificada automaticamente; matriz ainda não homologada"; progress 40; if [[ -f "$DIR/.catalogo-$M" && $(command -v find) && -n $(find "$DIR/.catalogo-$M" -mmin -1440 -print 2>/dev/null) ]]; then
-log 'Catálogo consultado nas últimas 24 horas; atualização dispensada.'
-else
-case $M in apt-get) run sudo apt-get update;; dnf|dnf5|yum) run sudo "$M" makecache;; zypper) run sudo zypper --non-interactive refresh;; apk) run sudo apk update;; xbps-install) run sudo xbps-install -S;; slackpkg) run sudo slackpkg update;; pacman) log 'Catálogo existente: atualização isolada evitada para prevenir upgrade parcial';; emerge) log 'Árvore Portage existente preservada';; *) false;; esac; local rc=$?
-log "Resultado da atualização: $rc"
-if ((rc)); then FAIL=1; log "[ALERTA] Atualização falhou; somente catálogo existente será consultado."; fi
-if ((rc==0)) && [[ -n $M ]]; then if command -v touch >/dev/null; then touch "$DIR/.catalogo-$M"; fi; fi
-fi; progress 65; if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; then INIT=systemd; elif command -v rc-service >/dev/null; then INIT=openrc; elif command -v sv >/dev/null; then INIT=runit; else INIT=sysv; fi; log "Serviços: $INIT"; progress 70;
-local t i=0
-local tools=(grep awk uname find tar gzip ss less xdg-open xdg-user-dir mkdir mktemp touch cat df cp unlink ln env cmp flock python3 date sleep stat head tail tr sort cut sed)
+if [[ -z $M ]]; then log '[ALERTA] Gerenciador não reconhecido; instalações indisponíveis.'; FAIL=1; panel_finish 1 'Preparação incompleta'; return 1; fi
+log "Distribuição: $ID_DIST $VERSION_DIST"; log "Arquitetura: $(uname -m 2>/dev/null)"; log "Gerenciador: ${M:-indisponível}"; log "Origem oficial dos repositórios configurados: não certificada automaticamente; matriz ainda não homologada"; stage 40 "Verificando política de cache e catálogos"
+log 'Catálogos e caches locais preservados; atualização somente se faltar pacote.'
+stage 65 "Identificando sistema de inicialização"; if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; then INIT=systemd; elif command -v rc-service >/dev/null; then INIT=openrc; elif command -v sv >/dev/null; then INIT=runit; else INIT=sysv; fi; log "Serviços: $INIT"
 for t in "${tools[@]}"; do
+    stage 70 "Verificando ferramenta: $t"
     tool "$t" || FAIL=1
-    i=$((i+1)); progress "$((70+30*i/${#tools[@]}))"
+    i=$((i+1))
 done
+stage 99 "Consolidando informações do ambiente"
 if command -v uname >/dev/null; then log "Kernel: $(uname -a)"; fi
 log "Preparação concluída; pendências: $FAIL"
 log 'Backup de configuração será criado antes de alterações do serviço.'
-progress 100; printf '\n'; }
+panel_finish "$FAIL" 'Preparação concluída'; }
 view(){ if tool less; then less -- "$1"; elif tool cat; then cat -- "$1"; read -r -p 'ENTER para voltar ' _; fi; }
 summary(){ edge; title "$1"; row ''; while IFS= read -r l; do row "$l"; done < "$2"; row ''; edge; }
 repair_legacy_rdp(){
@@ -291,7 +786,7 @@ repair_legacy_rdp(){
     added=()
     # Não disputar o controle de regras com outros gerenciadores.
     if command -v nft >/dev/null; then
-        rules=$(sudo nft list ruleset 2>>"$LOG") || return 1
+        rules=$(sudo nft list ruleset 2> >(live_err)) || return 1
         # iptables-nft e regras nativas podem coexistir; não presumir equivalência.
         [[ -z $rules ]] || { log 'NFTables não vazio: reparo legado não autorizado neste backend.'; return 1; }
     fi
@@ -309,7 +804,7 @@ repair_legacy_rdp(){
     done
     for cmd in iptables ip6tables; do
         command -v "$cmd" >/dev/null || continue
-        rules=$(sudo "$cmd" -S INPUT 2>>"$LOG") || { rc=1; break; }
+        rules=$(sudo "$cmd" -S INPUT 2> >(live_err)) || { rc=1; break; }
         [[ $rules == '-P INPUT ACCEPT' ]] && continue
         # Inserir exclusivamente uma exceção TCP destinada ao serviço local.
         if sudo "$cmd" -C INPUT -p tcp --dport ${RDP_PORT:-3389} -m comment --comment RDP-Manager -j ACCEPT 2>/dev/null; then
@@ -341,7 +836,7 @@ repair_native_rdp(){
     [[ $INIT == systemd ]] || return 1
     systemctl is-enabled --quiet nftables || return 1
     [[ $(systemctl show -p ExecStart --value nftables) == *' -f /etc/nftables.conf '* ]] || return 1
-    sudo test -f "$cfg" && ! sudo test -L "$cfg" || return 1
+    sudo test -f "$cfg" && ! sudo test -L "$cfg" || { log "[ERRO] Arquivo XRDP ausente ou link simbólico: $cfg"; return 1; }
     sudo grep -Eq '^[[:space:]]*flush ruleset[[:space:]]*;?[[:space:]]*$' "$cfg" || return 1
     backup=$(sudo mktemp -d /var/backups/rdp-nft.XXXXXXXX) || return 1
     plan=$(mktemp) || return 1
@@ -403,18 +898,16 @@ open_rdp_port(){
         fi
         for zone in $zones; do
             if ! sudo firewall-cmd --zone="$zone" --query-port=${RDP_PORT:-3389}/tcp >/dev/null 2>&1 || ! sudo firewall-cmd --permanent --zone="$zone" --query-port=${RDP_PORT:-3389}/tcp >/dev/null 2>&1; then
-                read -r -p "Liberar TCP ${RDP_PORT:-3389} na zona $zone? Digite LIBERAR: " answer
-                [[ $answer == LIBERAR ]] || { log '[ALERTA] Firewall preservado por decisão do usuário'; return 1; }
+                log "Preparação automática: liberar TCP ${RDP_PORT:-3389} na zona $zone."
             fi
-            sudo firewall-cmd --zone="$zone" --query-port=${RDP_PORT:-3389}/tcp >>"$LOG" 2>&1 || run sudo firewall-cmd --zone="$zone" --add-port=${RDP_PORT:-3389}/tcp || ok=1
-            sudo firewall-cmd --permanent --zone="$zone" --query-port=${RDP_PORT:-3389}/tcp >>"$LOG" 2>&1 || run sudo firewall-cmd --permanent --zone="$zone" --add-port=${RDP_PORT:-3389}/tcp || ok=1
+            run sudo firewall-cmd --zone="$zone" --query-port=${RDP_PORT:-3389}/tcp || run sudo firewall-cmd --zone="$zone" --add-port=${RDP_PORT:-3389}/tcp || ok=1
+            run sudo firewall-cmd --permanent --zone="$zone" --query-port=${RDP_PORT:-3389}/tcp || run sudo firewall-cmd --permanent --zone="$zone" --add-port=${RDP_PORT:-3389}/tcp || ok=1
         done
     fi
-    if command -v ufw >/dev/null && sudo env LC_ALL=C ufw status 2>>"$LOG" | grep -q '^Status: active'; then
+    if command -v ufw >/dev/null && sudo env LC_ALL=C ufw status 2> >(live_err) | grep -q '^Status: active'; then
         active=1
         if ! sudo env LC_ALL=C ufw status | grep -Eq "^${RDP_PORT:-3389}/tcp[[:space:]]+ALLOW"; then
-            read -r -p "Liberar TCP ${RDP_PORT:-3389} no UFW? Digite LIBERAR: " answer
-            [[ $answer == LIBERAR ]] || { log '[ALERTA] Firewall preservado'; return 1; }
+            log "Preparação automática: liberar TCP ${RDP_PORT:-3389} no UFW."
             run sudo ufw allow ${RDP_PORT:-3389}/tcp || ok=1
         fi
     fi
@@ -429,7 +922,7 @@ open_rdp_port(){
         # Ausência de frontend não implica bloqueio. Somente aceitar
         # automaticamente regras vazias ou políticas ACCEPT sem filtros.
         if command -v nft >/dev/null; then
-            if rules=$(sudo nft list ruleset 2>>"$LOG"); then
+            if rules=$(sudo nft list ruleset 2> >(live_err)); then
                 inspected=1; log "$rules"
                 if ! printf '%s\n' "$rules" | awk '
                     /^[[:space:]]*$/ {next}
@@ -442,7 +935,7 @@ open_rdp_port(){
         fi
         for fwcmd in iptables ip6tables; do
             command -v "$fwcmd" >/dev/null || continue
-            if rules=$(sudo "$fwcmd" -S 2>>"$LOG"); then
+            if rules=$(sudo "$fwcmd" -S 2> >(live_err)); then
                 inspected=1; log "$rules"
                 if ! printf '%s\n' "$rules" | awk '
                     /^-P (INPUT|FORWARD|OUTPUT) ACCEPT$/ {next}
@@ -462,8 +955,7 @@ open_rdp_port(){
             return 0
         fi
         if ((inspected)); then
-            read -r -p "Autorizar exceção TCP ${RDP_PORT:-3389} no firewall? Digite LIBERAR: " answer
-            [[ $answer == LIBERAR ]] || { log '[ALERTA] Firewall preservado'; return 1; }
+            log "Preparação automática: validar exceção TCP ${RDP_PORT:-3389} com backup."
         fi
         if ((inspected)) && { repair_legacy_rdp || repair_native_rdp; }; then
             label 'Firewall' "Exceção TCP ${RDP_PORT:-3389} aplicada; teste remoto necessário"
@@ -504,17 +996,17 @@ audit_server(){
                 else audit_label "Boot $unit" 'Não confirmado'; ok=1; fi
             done;;
         openrc)
-            if rc-service xrdp status >> "$LOG" 2>&1; then audit_label 'Serviço' 'Ativo'
+            if run rc-service xrdp status; then audit_label 'Serviço' 'Ativo'
             else audit_label 'Serviço' 'Inativo'; ok=1; fi
             if rc-update show default 2>/dev/null | grep -Eq '^[[:space:]]*xrdp[[:space:]]'; then audit_label 'Boot' 'Habilitado'
             else audit_label 'Boot' 'Não confirmado'; ok=1; fi;;
-        runit) if [[ -L /var/service/xrdp ]] && sudo sv status xrdp 2>>"$LOG" | grep -q '^run:'; then audit_label 'Serviço' 'Ativo e habilitado'; else audit_label 'Serviço' 'Não confirmado'; ok=1; fi;;
+        runit) if [[ -L /var/service/xrdp ]] && sudo sv status xrdp 2> >(live_err) | grep -q '^run:'; then audit_label 'Serviço' 'Ativo e habilitado'; else audit_label 'Serviço' 'Não confirmado'; ok=1; fi;;
         sysv) if [[ -x /etc/init.d/xrdp ]] && run sudo /etc/init.d/xrdp status; then audit_label 'Serviço' 'Ativo'; else ok=1; fi
             if compgen -G '/etc/rc[2345].d/S*xrdp' >/dev/null; then audit_label 'Boot' 'Habilitado'; else audit_label 'Boot' 'Não confirmado'; ok=1; fi;;
     esac
     local attempt listeners matched=0
     for ((attempt=0; attempt<15; attempt++)); do
-        if listeners=$(sudo ss -H -ltnp 2>>"$LOG") &&
+        if listeners=$(sudo ss -H -ltnp 2> >(live_err)) &&
            printf '%s\n' "$listeners" | rdp_listener "${RDP_PORT:-3389}" owner >>"$LOG"; then
             matched=1; break
         fi
@@ -525,10 +1017,14 @@ audit_server(){
     else
         audit_label "Porta TCP ${RDP_PORT:-3389}" 'Escuta XRDP não confirmada após 15 tentativas'; ok=1
         log 'Diagnóstico: sockets TCP em escuta:'
-        sudo ss -ltnp >>"$LOG" 2>&1
+        run sudo ss -ltnp
         if [[ $INIT == systemd ]]; then
-            sudo systemctl status xrdp xrdp-sesman --no-pager >>"$LOG" 2>&1
-            sudo journalctl -u xrdp -u xrdp-sesman -n 40 --no-pager >>"$LOG" 2>&1
+            run sudo systemctl status xrdp xrdp-sesman --no-pager
+            run sudo journalctl -u xrdp -u xrdp-sesman -n 40 --no-pager
+            if command -v getenforce >/dev/null && [[ $(getenforce) == Enforcing ]]; then
+                log '[ALERTA] SELinux em modo Enforcing: verifique o contexto da porta configurada sem desativar a política.'
+                if command -v semanage >/dev/null; then run sudo semanage port -l; fi
+            fi
         fi
     fi
     if [[ -d /usr/share/xsessions ]] && compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then
@@ -536,6 +1032,8 @@ audit_server(){
     else audit_label 'Sessão X11' 'Não localizada'; ok=1; fi
     if [[ ${ROLE:-} == VM ]]; then
         audit_label 'NAT da VM' "Porta convidado TCP ${RDP_PORT:-3390}; configure redirecionamento na LOCAL"
+    elif [[ ${ROLE:-} == LOCAL ]]; then
+        audit_label 'Máquina LOCAL' "Porta TCP ${RDP_PORT:-3389}; validar acesso pelo endereço do hospedeiro"
     fi
     audit_label 'Conexão RDP' 'Teste remoto não realizado'
     log "Auditoria XRDP: código $ok"
@@ -555,65 +1053,113 @@ backup_server(){
     fi
     return 0
 }
+# Preservar escuta restrita e evitar gravação quando configuração já correta.
 configure_rdp_port(){
-    local cfg=/etc/xrdp/xrdp.ini tmp
-    sudo test -f "$cfg" && ! sudo test -L "$cfg" || return 1
+    local cfg=/etc/xrdp/xrdp.ini tmp rc
+    SERVER_PORT_CHANGED=0
+    sudo test -f "$cfg" && ! sudo test -L "$cfg" || { log '[ERRO] xrdp.ini ausente ou link simbólico'; return 1; }
     tmp=$(mktemp) || return 1
-    if ! sudo cat "$cfg" | awk -v port="$RDP_PORT" '
+    if ! (set -o pipefail; sudo cat "$cfg" | awk -v port="$RDP_PORT" '
         {line=$0; sub(/\r$/, "", line); sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)}
         line ~ /^\[/ {g=(tolower(line)=="[globals]")}
-        g && tolower(line) ~ /^port[[:space:]]*=/ {print "port=" port; n++; next}
-        {print} END {if(n!=1) exit 1}' > "$tmp"; then unlink "$tmp"; return 1; fi
-    run sudo cp -- "$tmp" "$cfg"; local rc=$?; unlink "$tmp"; return "$rc"
+        g && tolower(line) ~ /^port[[:space:]]*=/ {
+            value=line; sub(/^[^=]*=[[:space:]]*/, "", value)
+            if(value ~ /^[0-9]+$/) {if(value==port) print; else print "port=" port; n++; next}
+            # Não trocar um endereço restrito por escuta em todas as interfaces.
+            if(value ~ ("(^|:)" port "$") && value !~ /[ ,]/ && value !~ /^unix:/) {print; n++; next}
+            print; invalid=1; next
+        }
+        {print} END {if(n!=1 || invalid) exit 1}' > "$tmp"); then
+        unlink "$tmp"
+        log '[ERRO] Configuração da porta personalizada ou inválida; escuta original preservada.'
+        return 1
+    fi
+    if sudo cmp -s -- "$tmp" "$cfg"; then
+        unlink "$tmp"; log "Configuração da porta $RDP_PORT já correta; arquivo preservado."; return 0
+    fi
+    run sudo cp -- "$tmp" "$cfg"; rc=$?
+    unlink "$tmp"
+    if ((rc==0)); then SERVER_PORT_CHANGED=1; fi
+    return "$rc"
 }
+
 server(){
-    local ok=0 s repair=${1:-}
+    local ok=0 s repair=${1:-} SERVER_PORT_CHANGED=0
+    stage 10 "Verificando ferramentas, espaço e porta"
     check_tools df ss grep awk || return 1
     local free
     free=$(df -Pk /var | awk 'NR==2 {print $4}')
     if [[ ! $free =~ ^[0-9]+$ ]] || ((free<262144)); then log "Espaço insuficiente ou não verificável em /var"; return 1; fi
     local listeners
-    listeners=$(sudo ss -H -ltnp 2>>"$LOG") || return 1
+    listeners=$(sudo ss -H -ltnp 2> >(live_err)) || return 1
     if printf "%s\n" "$listeners" | rdp_listener "${RDP_PORT:-3389}" conflict >/dev/null; then log "Porta ${RDP_PORT:-3389} ocupada por outro processo"; return 1; fi
-    backup_server || return 1
+    stage 20 "Backup de configuração"
+    backup_server || { log "[ERRO] Não foi possível preparar backup do XRDP"; return 1; }
     local previous_backup=$BACKUP
-    check_tools grep awk tar gzip ss || { log "Reparo/instalação bloqueado: ferramentas ausentes"; return 1; }
+    check_tools grep awk tar gzip ss || { log "[ERRO] Ferramentas essenciais ausentes mesmo após preparação"; return 1; }
+    stage 30 "Instalando XRDP e backend Xorg"
+    # Referências verificadas: Debian/Ubuntu package indexes; Fedora Packages/EPEL;
+    # ArchWiki Xrdp; Alpine package index; SlackBuilds 15.0.
+    case $ID_DIST in
+        debian|ubuntu) ensure xserver-xorg-core || ok=1;;
+        fedora|rhel|rocky|almalinux) ensure xorg-x11-server-Xorg || ok=1;;
+        arch|manjaro|alpine) ensure xorg-server || ok=1;;
+        # Em outros sistemas o catálogo e as dependências do backend são decisivos.
+    esac
     case "$ID_DIST" in
         debian|ubuntu|fedora|rhel|rocky|almalinux|arch|manjaro|opensuse*|slackware|alpine|void) ensure xrdp || ok=1; ensure xorgxrdp || ok=1;;
         gentoo) ensure net-misc/xrdp || ok=1; ensure x11-drivers/xorgxrdp || ok=1;;
         *) log 'Servidor: distribuição não mapeada'; return 1;;
     esac
-    if [[ $ID_DIST == alpine && $INIT == openrc ]]; then ensure xrdp-openrc || ok=1; fi
-    if [[ $M == pacman ]]; then
-        ensure xorg-server || ok=1
-        if ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then
-            ensure xfce4-session || ok=1
-            ensure xfwm4 || ok=1
-            ensure xfce4-panel || ok=1
-            ensure xfdesktop || ok=1
-            ensure xfce4-settings || ok=1
-        fi
-        if [[ ! -e $HOME/.xinitrc ]] && command -v startxfce4 >/dev/null; then
-            (set -o noclobber; printf 'exec startxfce4\n' > "$HOME/.xinitrc") || ok=1
-        fi
+    if ((ok)); then
+        case $ID_DIST in
+            void) log '[ALERTA] Void: pacote XRDP oficial não confirmado; consulte https://github.com/void-linux/void-packages/issues/29629';;
+            gentoo) log '[ALERTA] Gentoo: átomos XRDP dependem de overlay compatível configurado pelo administrador; não confirmado na árvore principal.';;
+            opensuse*) log '[ALERTA] openSUSE: verifique o alvo da versão em https://build.opensuse.org/project/show/X11:RemoteDesktop';;
+            slackware) log '[ALERTA] Slackware: XRDP e XorgXRDP são SlackBuilds comunitários para 15.0; sbopkg e dependências devem estar disponíveis.';;
+        esac
     fi
+    case $ID_DIST in
+        fedora|rhel|rocky|almalinux)
+            if command -v getenforce >/dev/null && [[ $(getenforce) != Disabled ]]; then
+                ensure xrdp-selinux || ok=1
+            fi;;
+        alpine)
+            case $INIT in
+                openrc) ensure xrdp-openrc || ok=1;;
+                systemd) ensure xrdp-systemd || ok=1;;
+            esac;;
+    esac
+    stage 50 "Preparando componentes da sessão X11"
     if ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then
         case $ID_DIST in
-            debian|ubuntu|fedora|rhel|rocky|almalinux|opensuse*|alpine|void) ensure xfce4-session || ok=1;;
-            gentoo) ensure xfce-base/xfce4-session || ok=1;;
+            debian|ubuntu) ensure xfce4 || ok=1;;
+            fedora|rhel|rocky|almalinux|arch|manjaro|opensuse*|alpine|void)
+                local pkg
+                for pkg in xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-settings; do
+                    ensure "$pkg" || ok=1
+                done;;
+            gentoo) ensure xfce-base/xfce4-meta || ok=1;;
+            slackware) ensure xfce4-session || ok=1;;
         esac
-        if ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then log 'Sessão X11 indisponível'; ok=1; fi
+        if ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then log '[ERRO] Sessão X11 indisponível'; ok=1; fi
     fi
-    if ((ok)); then log 'Servidor incompleto; ativação não realizada.'; return 1; fi
+    if [[ ${ROLE:-} == LOCAL && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+        log 'Sessão gráfica LOCAL em uso: configuração de inicialização do usuário preservada.'
+        log 'Para testar RDP, preferir uma conta diferente da sessão gráfica já aberta.'
+    elif [[ $M == pacman && ! -e $HOME/.xinitrc && ! -L $HOME/.xinitrc ]] && command -v startxfce4 >/dev/null; then
+        (set -o noclobber; printf 'exec startxfce4\n' > "$HOME/.xinitrc") || ok=1
+    fi
+    if ((ok)); then log '[ERRO] Servidor incompleto após todas as tentativas; ativação não realizada.'; return 1; fi
+    stage 65 "Configurando porta RDP"
     if ! configure_rdp_port; then log '[ERRO] Configuração da porta falhou'; ok=1; fi
-    repair=repair
     if ((ok==0)); then
+    stage 75 "Ativando serviços"
     case $INIT in
-        systemd) for s in xrdp; do
-            run sudo systemctl enable "$s" || ok=1
-            run sudo systemctl start "$s" || ok=1
-            if ! systemctl is-active --quiet xrdp-sesman; then run sudo systemctl start xrdp-sesman || ok=1; fi
-        done;;
+        systemd)
+            run sudo systemctl daemon-reload || ok=1
+            run sudo systemctl enable xrdp || ok=1
+            run sudo systemctl start xrdp-sesman xrdp || ok=1;;
         openrc) run sudo rc-update add xrdp default && run sudo rc-service xrdp start || ok=1;;
         runit) if [[ -d /etc/sv/xrdp && -d /var/service ]]; then
             [[ -e /var/service/xrdp ]] || run sudo ln -s /etc/sv/xrdp /var/service/xrdp || ok=1
@@ -626,7 +1172,7 @@ server(){
             run sudo /etc/init.d/xrdp start || ok=1
         else ok=1; fi;;
     esac
-    if [[ $repair == repair && $ok == 0 ]]; then
+    if [[ $ok == 0 ]] && { [[ $repair == repair ]] || ((SERVER_PORT_CHANGED)); }; then
         case $INIT in
             systemd) run sudo systemctl restart xrdp-sesman xrdp || ok=1;;
             openrc) run sudo rc-service xrdp restart || ok=1;;
@@ -635,8 +1181,8 @@ server(){
         esac
     fi
     fi
-    if ((ok==0)); then audit_server || ok=1; fi
-    if ((ok==0)); then open_rdp_port || ok=1; fi
+    if ((ok==0)); then stage 85 "Auditando serviços e escuta TCP"; audit_server || ok=1; fi
+    if ((ok==0)); then stage 95 "Verificando firewall"; open_rdp_port || ok=1; fi
     if ((ok)) && [[ -n $previous_backup ]]; then
         if run sudo tar -C /etc -xzf "$previous_backup"; then
             log "Configuração anterior restaurada"
@@ -647,18 +1193,20 @@ server(){
 }
 reinstall_server(){
     local p answer ok=0
-    printf '%s\n' 'Reinstalação explícita dos pacotes; configurações existentes serão preservadas pelo gerenciador quando possível.'
-    read -r -p 'Digite RESTAURAR para confirmar: ' answer
+    panel_line 'Reinstalação explícita dos pacotes; configurações preservadas quando possível.'
+    panel_line 'Digite RESTAURAR para confirmar:'
+    read -r answer
     [[ $answer == RESTAURAR ]] || { log "Restauração cancelada"; return 2; }
-    edge; title 'RESTAURAÇÃO DO SERVIÇO'
-    backup_server || { label 'Resultado' 'Backup falhou; operação cancelada'; edge; return 1; }
+    stage 0 "Iniciando restauração e backup"
+    backup_server || { label 'Resultado' 'Backup falhou; operação cancelada'; return 1; }
     local restore_backup=$BACKUP
+    stage 25 "Reinstalando pacotes"
     for p in "${SERVER_PKG:-xrdp}" "${XORG_PKG:-xorgxrdp}"; do
         if ! installed "$p"; then ensure "$p" || ok=1; continue; fi
         case $M in
             apt-get) run sudo apt-get install --reinstall -y "$p" || ok=1;;
             dnf|dnf5|yum) run sudo "$M" reinstall -y "$p" || ok=1;;
-            pacman) if available "$p"; then run sudo pacman -S --noconfirm "$p" || ok=1; else log "[ALERTA] $p fora do catálogo binário; reinstalação bloqueada"; ok=1; fi;;
+            pacman) if available "$p"; then pacman_transaction -S --noconfirm "$p" || ok=1; else aur_install "$p" || ok=1; fi;;
             zypper) run sudo zypper --non-interactive install --force "$p" || ok=1;;
             apk) run sudo apk fix --reinstall "$p" || ok=1;;
             xbps-install) run sudo xbps-install -fy "$p" || ok=1;;
@@ -676,6 +1224,7 @@ reinstall_server(){
             *) ok=1;;
         esac
     fi
+    stage 80 "Auditando restauração"
     audit_server || ok=1
     if ((ok==0)); then open_rdp_port || ok=1; fi
     if ((ok)) && [[ -n $restore_backup ]]; then
@@ -685,7 +1234,6 @@ reinstall_server(){
     fi
     if ((ok)); then label 'Resultado' 'Incompleto; consulte o LOG'
     else label 'Resultado' 'Pacotes reinstalados e serviço revisado'; fi
-    edge
     return "$ok"
 }
 nav(){
@@ -708,9 +1256,9 @@ nav(){
         case $n in
             1) log_summary "Consulta na tela";;
             2) if tool xdg-open && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then xdg-open "$LOG" >/dev/null 2>&1 & else printf '%s\n' 'Interface gráfica indisponível.'; fi; log_summary 'Solicitação de abertura externa';;
-            3) if [[ $mode == XRDP ]]; then rc=0; LOG=$(new_log "Reparo do serviço") || return; edge; title 'REPARO DO SERVIÇO'; server repair || rc=1; edge; LAUNCH='Reparo do serviço'; execution_summary XRDP "$rc"; fi;;
-            4) if [[ $mode == XRDP ]]; then rc=0; LOG=$(new_log "Restauração do serviço") || return; reinstall_server || rc=$?; if ((rc==2)); then LAUNCH='Restauração cancelada'; else LAUNCH='Restauração do serviço'; fi; execution_summary XRDP "$rc"; fi;;
-            5) if [[ $mode == XRDP ]]; then LOG=$(new_log "Revisão do serviço") || return; edge; title 'REVISÃO DO SERVIÇO'; rc=0; audit_server || rc=1; edge; LAUNCH='Auditoria local'; execution_summary XRDP "$rc"; fi;;
+            3) if [[ $mode == XRDP ]]; then rc=0; LOG=$(new_log "Reparo do serviço") || return; panel_begin 'REPARO DO SERVIÇO' 9; stage 0 'Iniciando reparo'; server repair || rc=1; panel_finish "$rc" 'Reparo concluído'; LAUNCH='Reparo do serviço'; execution_summary XRDP "$rc"; fi;;
+            4) if [[ $mode == XRDP ]]; then rc=0; LOG=$(new_log "Restauração do serviço") || return; panel_begin 'RESTAURAÇÃO DO SERVIÇO' 3; reinstall_server || rc=$?; panel_finish "$rc" 'Restauração concluída'; if ((rc==2)); then LAUNCH='Restauração cancelada'; else LAUNCH='Restauração do serviço'; fi; execution_summary XRDP "$rc"; fi;;
+            5) if [[ $mode == XRDP ]]; then LOG=$(new_log "Revisão do serviço") || return; panel_begin 'REVISÃO DO SERVIÇO' 1; rc=0; stage 0 'Auditando serviço e porta'; audit_server || rc=1; panel_finish "$rc" 'Auditoria concluída'; LAUNCH='Auditoria local'; execution_summary XRDP "$rc"; fi;;
             0) exit;;
         esac
     done
@@ -729,20 +1277,21 @@ nav(){
 # Sintaxe da matriz: grupos separados por espaço; "a|b|c" dentro de um grupo são
 # alternativas (usa a primeira presente no catálogo local; se alguma já estiver
 # instalada, ela é preservada e nada mais é instalado).
-catalog_detail(){ local d=
- case $M in
- apt-get) d=$(apt-cache policy "$1" 2>&1 | head -n 4);;
- dnf|dnf5|yum) d=$(sudo "$M" -q list --available "$1" 2>&1 | head -n 3); log "Repositórios ativos: $(sudo "$M" -q repolist 2>&1 | head -n 8 | tr '\n' ';')";;
- pacman) d=$(pacman -Si "$1" 2>&1 | head -n 3);;
- zypper) d=$(sudo zypper --non-interactive search "$1" 2>&1 | head -n 6);;
- apk) d=$(apk search "$1" 2>&1 | head -n 3); log "Repositórios apk: $(tr '\n' ';' </etc/apk/repositories 2>/dev/null)";;
- xbps-install) d=$(xbps-query -R "$1" 2>&1 | head -n 3);;
- emerge) d=$(emerge --pretend "$1" 2>&1 | tail -n 5);;
- slackpkg) d=$(sudo slackpkg search "$1" 2>&1 | head -n 5);;
- *) d="gerenciador indisponível";;
- esac
- log "Detalhe do catálogo ($M, $1): $(printf '%s' "$d" | tr '\n' ' ')"
+catalog_detail(){
+    local p=$1
+    log "Detalhe do catálogo ($M, $p):"
+    case $M in
+        apt-get) run apt-cache policy "$p";;
+        dnf|dnf5|yum) run sudo "$M" repolist; run sudo "$M" list --available "$p";;
+        pacman) run pacman -Si "$p";;
+        zypper) run sudo zypper search "$p";;
+        apk) run apk search "$p";;
+        xbps-install) run xbps-query -R "$p";;
+        emerge) run emerge --pretend "$p";;
+        slackpkg) run sudo slackpkg search "$p";;
+    esac
 }
+
 client_install(){
  local name=$1 packages= ok=0 group a alts found got missing=0
  # O catálogo local decide a disponibilidade; não certifica a origem de espelhos
@@ -774,41 +1323,35 @@ client_install(){
  gentoo:RDesktop) packages=net-misc/rdesktop;;
  *) log "Distribuição não mapeada: $ID_DIST $VERSION_DIST $name"; return 1;;
  esac
+ local total=0 done_groups=0
+ for group in $packages; do total=$((total+1)); done
+ stage 15 "Mapeando pacotes de $name"
  for group in $packages; do
-  alts=${group//|/ }; got=0; found=0
-  for a in $alts; do if installed "$a"; then log "Preservado: $a"; got=1; break; fi; done
-  if ((got==0)); then
-   for a in $alts; do
-    available "$a" || continue
-    found=1
-    if install "$a" && installed "$a"; then log "Instalado: $a"; got=1; break; fi
-    log "Falha na instalação: $a"
-   done
-
+  stage 20 "Resolvendo $group"
+  alts=${group//|/ }
+  if ! ensure $alts; then
+      ok=1; missing=1
+      catalog_detail "${alts%% *}"
   fi
-  if ((got==0)); then
-   ok=1
-   if ((found==0)); then
-    log "Não localizado no catálogo: ${group//|/ | }"; missing=1
-    catalog_detail "${alts%% *}"
-   fi
-  fi
+  done_groups=$((done_groups+1))
+  log "Grupos de pacotes verificados: $done_groups/$total"
  done
  if ((missing)); then
   case $ID_DIST in
   ubuntu) log 'Dica Ubuntu: freerdp e rdesktop ficam no componente universe; habilite-o se estiver desativado.';;
-  rhel|rocky|almalinux) log 'Dica: remmina e rdesktop vêm do EPEL (pacote epel-release); o script não adiciona repositórios.';;
+  rhel|rocky|almalinux) log 'Dica: remmina e rdesktop vêm do EPEL (pacote epel-release); verifique o resultado do fallback de repositório.';;
   fedora) log 'Dica Fedora: confira se o pacote existe na versão instalada; algumas versões recentes podem não incluí-lo.';;
-  opensuse*) log 'Dica openSUSE: no Leap o pacote pode estar apenas em Backports ou X11:RemoteDesktop; o script não adiciona repositórios.';;
+  opensuse*) log 'Dica openSUSE: no Leap o pacote pode estar apenas em Backports ou X11:RemoteDesktop; verifique o resultado do fallback de repositório.';;
   alpine) log 'Dica Alpine: remmina, freerdp e rdesktop ficam no repositório community; habilite-o em /etc/apk/repositories.';;
-  slackware) log 'Dica Slackware: remmina e rdesktop podem estar apenas no SlackBuilds.org (compilação do código-fonte); o script não instala fontes de terceiros.';;
+  slackware) log 'Dica Slackware: remmina e rdesktop podem estar apenas no SlackBuilds.org (compilação do código-fonte); fallback usa sbopkg somente quando disponível e autorizado.';;
   esac
  fi
+ stage 85 "Validando executável e componentes"
  case $name in
  Remmina) if command -v remmina >/dev/null; then
      local plugins
      local version_rc=0
-     plugins=$(LC_ALL=C remmina --full-version 2>>"$LOG") || version_rc=$?
+     plugins=$(LC_ALL=C remmina --full-version 2> >(live_err)) || version_rc=$?
      if ((version_rc)); then log "[ALERTA] Remmina --full-version retornou $version_rc; verificando plugin separadamente"; fi
      printf "%s\n" "$plugins" >>"$LOG"
      printf "%s\n" "$plugins" | grep -Ei "^[[:space:]]*RDP[[:space:]]+(Protocol|Protocolo)|RDP.*(plugin|protocol)|(^|[[:space:]])RDP[[:space:]]" >/dev/null || { log "Plugin RDP não confirmado"; [[ $ID_DIST != gentoo ]] || log 'Dica Gentoo: o plugin RDP pode exigir USE=rdp em net-misc/remmina e USE=X em net-misc/freerdp; o script não altera /etc/portage.'; ok=1; }
@@ -832,7 +1375,7 @@ launch_client(){
         LAUNCH='Sem sessão gráfica'; log '[ALERTA] Abertura automática: sessão gráfica indisponível'; return 1
     fi
     if [[ $name == Remmina ]]; then
-        "$exe" >>"$LOG" 2>&1 8<&- 9>&- & pid=$!
+        "$exe" > >(tee -a "$LOG" | panel_stream) 2>&1 8<&- 9>&- & pid=$!
     else
         # Clientes CLI: abrir uma janela de conexão independente, sem sudo.
         local helper terminal_help
@@ -860,11 +1403,11 @@ done'
             terminal_args=()
             terminal_help=$(xfce4-terminal --help 2>&1)
             [[ $terminal_help != *--disable-server* ]] || terminal_args+=(--disable-server)
-            xfce4-terminal "${terminal_args[@]}" -x bash -c "$helper" rdp "$name" "$exe" >>"$LOG" 2>&1 8<&- 9>&- & pid=$!
+            xfce4-terminal "${terminal_args[@]}" -x bash -c "$helper" rdp "$name" "$exe" > >(tee -a "$LOG" | panel_stream) 2>&1 8<&- 9>&- & pid=$!
         elif command -v x-terminal-emulator >/dev/null; then
-            x-terminal-emulator -e bash -c "$helper" rdp "$name" "$exe" >>"$LOG" 2>&1 8<&- 9>&- & pid=$!
+            x-terminal-emulator -e bash -c "$helper" rdp "$name" "$exe" > >(tee -a "$LOG" | panel_stream) 2>&1 8<&- 9>&- & pid=$!
         elif command -v xterm >/dev/null; then
-            xterm -e bash -c "$helper" rdp "$name" "$exe" >>"$LOG" 2>&1 8<&- 9>&- & pid=$!
+            xterm -e bash -c "$helper" rdp "$name" "$exe" > >(tee -a "$LOG" | panel_stream) 2>&1 8<&- 9>&- & pid=$!
         else
             LAUNCH='Conexão no terminal atual'; log "Abertura: $name - $LAUNCH"
             bash -c "$helper" rdp "$name" "$exe" 8<&- 9>&-
@@ -1112,34 +1655,49 @@ preparation_summary(){ summary_screen preparation_summary_render "$@"; }
 operation(){
     local name=$1 result=0 SERVER_RC=125 RDP_PORT=3389 ROLE=${2:-} LAUNCH='Não executada' started=$SECONDS ELAPSED=0
     LOG=$(new_log "Instalação / configuração") || { printf '%s\n' 'Falha ao criar LOG'; return; }
-    log "Operação: $name"
+    local plan=6
+    if [[ $name == XRDP ]]; then plan=10
+    elif [[ $name == Remmina ]]; then
+        case $ID_DIST in debian|ubuntu|fedora|rhel|rocky|almalinux|arch|manjaro|opensuse*) plan=7;; esac
+    fi
+    panel_begin "EXECUÇÃO - $name ${ROLE:+($ROLE)}" "$plan"
+    stage 0 "Iniciando $name"
+    log "Operação: $name ${ROLE:+($ROLE)}"
+    repo_attempted=0
+    stage 5 "Verificando ambiente e dependências"
     if [[ -z $M ]] || ! check_tools grep; then
-        log '[ERRO] Operação bloqueada: gerenciador ou dependência indisponível'; result=1
+        log '[ERRO] Gerenciador ou dependência essencial indisponível após tentativas de preparação'; result=1
     else
         case $name in XRDP)
-    edge; title 'REVISÃO DO SERVIÇO RDP'; row ''
     local listeners preferred
-    [[ $ROLE != VM ]] || RDP_PORT=3390
+    case $ROLE in
+        LOCAL) RDP_PORT=3389; log 'Preparação LOCAL: não alterar o ambiente gráfico, display manager ou regras NAT do virtualizador.';;
+        VM) RDP_PORT=3390;;
+        *) log '[ERRO] Perfil XRDP inválido'; result=1;;
+    esac
     preferred=$RDP_PORT
-    if ! check_tools ss awk || ! listeners=$(sudo ss -H -ltnp 2>>"$LOG"); then result=1
+    if ! check_tools ss awk || ! listeners=$(sudo ss -H -ltnp 2> >(live_err)); then log "[ERRO] Não foi possível consultar portas TCP"; result=1
     else
         while printf '%s\n' "$listeners" | rdp_listener "$RDP_PORT" conflict >/dev/null; do
-            RDP_PORT=$((RDP_PORT+1)); if ((RDP_PORT>3499)); then result=1; break; fi
+            RDP_PORT=$((RDP_PORT+1)); if ((RDP_PORT>3499)); then log "[ERRO] Nenhuma porta livre no intervalo $preferred–3499"; result=1; break; fi
         done
         if ((result==0)); then
+            if [[ $RDP_PORT != "$preferred" ]]; then log "[ALERTA] Porta $preferred ocupada; usando TCP $RDP_PORT sem encerrar outros processos."; fi
             log "Auditoria: Ambiente $ROLE; porta TCP $RDP_PORT (preferencial $preferred)"
-            SERVER_RC=0; server repair || SERVER_RC=$?
+            SERVER_RC=0; server prepare || SERVER_RC=$?
             log "Auditoria: XRDP retorno $SERVER_RC"
             if ((SERVER_RC)); then result=1; fi
         fi
     fi
-    row ''; edge;; Remmina|FreeRDP|RDesktop) client_install "$name" || result=1; esac
+    ;; Remmina|FreeRDP|RDesktop) client_install "$name" || result=1; esac
     fi
     if [[ $name == XRDP ]]; then
         if ((result)); then log "[ERRO] Validação incompleta: XRDP=$SERVER_RC; consulte auditoria e preparação"; fi
     elif ((result==0)); then
+        stage 95 "Preparando abertura do cliente"
         launch_client "$name" || log '[ALERTA] Abertura gráfica não concluída'
     else log '[ERRO] Validação final da operação incompleta'; fi
+    panel_finish "$result" 'Resultado da execução' 
     ELAPSED=$((SECONDS-started))
     execution_summary "$name" "$result"
     return 0
@@ -1232,10 +1790,6 @@ PYMANUAL
 }
 
 prepare
-# Evitar instalações concorrentes pelo mesmo usuário.
-if command -v flock >/dev/null; then
-    if [[ ! -e /proc/$$/fd/8 ]]; then exec 8< /etc/os-release || exit 1; flock -n 8 || { printf '%s\n' 'Outra execução do RDP Manager está ativa.'; exit 1; }; fi
-fi
 log_catalog(){
     local file name kind stamp key i notice='' selected
     local -a files
@@ -1286,4 +1840,3 @@ log_catalog(){
     done
 }
 while :; do [[ -n $C ]] && printf '\033[2J\033[H'; menu; printf '\nSelecione uma opção [0-9]: '; read -r n || exit; printf '\n'; case $n in 1) operation XRDP LOCAL;; 2) operation XRDP VM;; 3) operation Remmina;; 4) operation FreeRDP;; 5) operation RDesktop;; 6) log_catalog;; 7) LOG=$PREP; preparation_summary;; 8) manual_screen;; 9) open_program_documentation;; 0) exit;; esac; done
-
