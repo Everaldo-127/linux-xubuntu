@@ -115,7 +115,9 @@ menu(){
     option '6 - Ver LOG na tela'
     option '7 - Ver resumo da preparação'
     option '8 - Como ABRIR o RDP da LOCAL e da REMOTA'
-    option '9 - Abrir documentação do programa'
+    option '9 - Instalar Chromium'
+    option '10 - Instalar Firefox'
+    option '11 - Abrir documentação do programa'
     row ''; option '0 - SAIR'; row ''; edge; ui_printf '\n'
     :
 }
@@ -299,7 +301,7 @@ pacman_wait(){
             if ((idle_rc==0)) && [[ -f $lock && ! -L $lock ]]; then
                 stamp=$(sudo stat -c '%d:%i:%Y:%s' -- "$lock") || return 1
                 log "[ALERTA] Possível lock abandonado: nenhum gerenciador ou usuário do arquivo identificado."
-                if [[ -t 0 || -t 1 ]] && [[ -r /dev/tty ]]; then
+                if [[ ${BROWSER_UNATTENDED:-0} == 0 ]] && [[ -t 0 || -t 1 ]] && [[ -r /dev/tty ]]; then
                     panel_line 'Confirma a remoção SOMENTE do lock abandonado? Digite SIM:'
                     IFS= read -r answer </dev/tty || return 1
                     if [[ $answer == SIM ]]; then
@@ -344,6 +346,37 @@ pacman_transaction(){
 # https://packages.debian.org/search?keywords=rdp&suite=bookworm
 # https://github.com/void-linux/void-packages/blob/master/srcpkgs/freerdp/template
 # Consulta exata no catálogo local do gerenciador, sem adicionar fontes externas.
+# Fedora: repoquery pode retornar código zero mesmo quando não há resultados.
+# Validar o nome RPM exato, nunca confundir bibliotecas/subpacotes.
+fedora_available(){
+    local p=$1 data line rc=0
+    data=$(LC_ALL=C sudo "$M" repoquery --available --qf '%{name}\n' "$p" 2> >(live_err)) || rc=$?
+    log "$data"
+    if ((rc==0)); then
+        while IFS= read -r line; do [[ $line != "$p" ]] || return 0; done <<< "$data"
+        return 1
+    fi
+    # DNF antigo sem repoquery: list continua sendo suportado.
+    data=$(LC_ALL=C sudo "$M" list --available "$p" 2> >(live_err)) || return 1
+    log "$data"
+    while IFS= read -r line; do [[ $line != "$p".* ]] || return 0; done <<< "$data"
+    return 1
+}
+# Resolver a ferramenta ausente pelo caminho do executável, não por semelhança
+# de nomes. DNF verifica as dependências e assinaturas do RPM.
+fedora_tool_provider(){
+    local t=$1 path
+    [[ $t =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    for path in "/usr/bin/$t" "/usr/sbin/$t"; do
+        log "Fedora: pesquisando provedor oficial/configurado de $path"
+        if run sudo "$M" provides "$path"; then
+            run sudo "$M" --setopt=gpgcheck=1 --setopt=keepcache=1 -y install "$path" || continue
+            hash -r
+            command -v "$t" >/dev/null 2>&1 && { log "Ferramenta validada: $t"; return 0; }
+        fi
+    done
+    return 1
+}
 available(){
     local p=$1 data rc=0 line
     case $M in
@@ -353,7 +386,8 @@ available(){
             while IFS= read -r line; do
                 case $line in *Candidate:*) [[ $line != *\(none\)* ]] && return 0;; esac
             done <<< "$data"; return 1;;
-        dnf|dnf5|yum) run sudo "$M" list --available "$p";;
+        dnf|dnf5|yum)
+            if [[ $ID_DIST == fedora ]]; then fedora_available "$p"; else run sudo "$M" list --available "$p"; fi;;
         pacman)
             data=$(LC_ALL=C pacman -Si "$p" 2>&1); rc=$?
             if ((rc==0)); then log "$data"; return 0; fi
@@ -379,7 +413,7 @@ available(){
 }
 
 installed(){ case $M in apt-get) [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null) == 'install ok installed' ]];; dnf|dnf5|yum|zypper) rpm -q "$1" >/dev/null 2>&1;; pacman) pacman -Q "$1" >/dev/null 2>&1;; apk) apk info -e "$1" >/dev/null 2>&1;; xbps-install) xbps-query "$1" >/dev/null 2>&1;; emerge) compgen -G "/var/db/pkg/$1-[0-9]*" >/dev/null;; slackpkg) compgen -G "/var/log/packages/$1-[0-9]*" >/dev/null;; esac; }
-install(){ if installed "$1"; then log "Preservado: $1"; return 0; fi; case $M in apt-get) run sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::AllowUnauthenticated=false -o Binary::apt-get::APT::Keep-Downloaded-Packages=true install -y "$1";; dnf|dnf5|yum) run sudo "$M" --setopt=gpgcheck=1 --setopt=keepcache=1 install -y "$1";; pacman) pacman_transaction -S --needed --noconfirm "$1";; zypper) run sudo zypper --non-interactive install "$1";; apk) run sudo apk add "$1";; xbps-install) run sudo xbps-install -y "$1";; emerge) run sudo emerge --noreplace "$1";; slackpkg) run sudo slackpkg -batch=on -default_answer=y install "$1";; *) return 1;; esac; }
+install(){ if installed "$1"; then log "Preservado: $1"; return 0; fi; case $M in apt-get) run sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::AllowUnauthenticated=false -o Binary::apt-get::APT::Keep-Downloaded-Packages=true install -y "$1";; dnf|dnf5|yum) run sudo "$M" --setopt=gpgcheck=1 --setopt=keepcache=1 install -y "$1";; pacman) pacman_transaction -S --needed --noconfirm "$1";; zypper) run sudo zypper --non-interactive install "$1";; apk) run sudo apk add "$1";; xbps-install) run sudo xbps-install -y "$1";; emerge) run sudo emerge --ask=n --noreplace "$1";; slackpkg) run sudo slackpkg -batch=on -default_answer=y install "$1";; *) return 1;; esac; }
 # Fallback por gerenciador: nunca desabilitar assinaturas nem executar builds como root.
 repo_attempted=0
 repo_fallback(){
@@ -442,11 +476,11 @@ repo_fallback(){
             fi
             run sudo apk update;;
         debian:apt-get) run sudo apt-get update;;
-        fedora:dnf*|fedora:yum) run sudo "$M" makecache;;
+        fedora:dnf*|fedora:yum) run sudo "$M" --refresh makecache;;
         opensuse*:zypper) run sudo zypper --non-interactive refresh;;
         void:xbps-install) run sudo xbps-install -S;;
-        gentoo:emerge) run sudo emerge --sync;;
-        slackware:slackpkg) run sudo slackpkg update;;
+        gentoo:emerge) run sudo emerge --ask=n --sync;;
+        slackware:slackpkg) if [[ ${BROWSER_UNATTENDED:-0} == 1 ]]; then run sudo slackpkg -batch=on -default_answer=y update; else run sudo slackpkg update; fi;;
         *) return 1;;
     esac
 }
@@ -675,6 +709,7 @@ ensure(){
             if install "$p" && installed "$p"; then log "Instalado: $p"; return 0; fi
         else
             log "Ausente no catálogo: $p; iniciando recuperação."
+            if [[ $ID_DIST == fedora ]]; then run sudo "$M" search "$p" || :; fi
         fi
     done
     for p in "$@"; do
@@ -706,6 +741,7 @@ require_tool(){
         hash -r
         if command -v "$t" >/dev/null 2>&1; then log "Ferramenta validada: $t"; return 0; fi
     done
+    if [[ $ID_DIST == fedora ]] && fedora_tool_provider "$t"; then return 0; fi
     log "PENDÊNCIA: ferramenta indisponível: $t"
     return 1
 }
@@ -737,6 +773,12 @@ tool(){
         grep|tar|gzip|less|sed) p=$t; if [[ $ID_DIST == gentoo ]]; then case $t in tar|gzip) p=app-arch/$t;; less) p=sys-apps/less;; *) p=sys-apps/$t;; esac; fi;;
         *) log "Ferramenta sem mapeamento: $t"; return 1;;
     esac
+    if [[ $ID_DIST == fedora ]]; then
+        case $t in
+            iptables|ip6tables|iptables-save|ip6tables-save) require_tool "$t" iptables-nft; return $?;;
+            flock) require_tool "$t" util-linux-core util-linux; return $?;;
+        esac
+    fi
     require_tool "$t" "$p"
 }
 check_tools(){
@@ -1121,6 +1163,9 @@ server(){
     fi
     case $ID_DIST in
         fedora|rhel|rocky|almalinux)
+            if [[ $ID_DIST == fedora && -e /sys/fs/selinux/enforce ]] && ! command -v getenforce >/dev/null; then
+                require_tool getenforce libselinux-utils || ok=1
+            fi
             if command -v getenforce >/dev/null && [[ $(getenforce) != Disabled ]]; then
                 ensure xrdp-selinux || ok=1
             fi;;
@@ -1205,7 +1250,7 @@ reinstall_server(){
         if ! installed "$p"; then ensure "$p" || ok=1; continue; fi
         case $M in
             apt-get) run sudo apt-get install --reinstall -y "$p" || ok=1;;
-            dnf|dnf5|yum) run sudo "$M" reinstall -y "$p" || ok=1;;
+            dnf|dnf5|yum) run sudo "$M" --setopt=gpgcheck=1 --setopt=keepcache=1 reinstall -y "$p" || ok=1;;
             pacman) if available "$p"; then pacman_transaction -S --noconfirm "$p" || ok=1; else aur_install "$p" || ok=1; fi;;
             zypper) run sudo zypper --non-interactive install --force "$p" || ok=1;;
             apk) run sudo apk fix --reinstall "$p" || ok=1;;
@@ -1301,7 +1346,8 @@ client_install(){
  debian:FreeRDP|ubuntu:FreeRDP) packages='freerdp3-x11|freerdp2-x11|freerdp-x11';;
  debian:RDesktop|ubuntu:RDesktop) packages=rdesktop;;
  fedora:Remmina|rhel:Remmina|rocky:Remmina|almalinux:Remmina) packages='remmina remmina-plugins-rdp';;
- fedora:FreeRDP|rhel:FreeRDP|rocky:FreeRDP|almalinux:FreeRDP) packages='freerdp|freerdp-x11';;
+ fedora:FreeRDP) packages=freerdp;;
+ rhel:FreeRDP|rocky:FreeRDP|almalinux:FreeRDP) packages='freerdp|freerdp-x11';;
  fedora:RDesktop|rhel:RDesktop|rocky:RDesktop|almalinux:RDesktop) packages=rdesktop;;
  arch:Remmina|manjaro:Remmina) packages='remmina freerdp';;
  arch:FreeRDP|manjaro:FreeRDP) packages=freerdp;;
@@ -1652,6 +1698,142 @@ document_screen(){
 execution_summary(){ summary_screen execution_summary_render "$@"; }
 log_summary(){ document_screen log_summary_render "$@"; }
 preparation_summary(){ summary_screen preparation_summary_render "$@"; }
+# Navegadores: resolução nativa, sem instalar pacotes de nomes semelhantes.
+browser_candidates(){
+    if [[ $ID_DIST == fedora ]]; then
+        case $1 in Chromium) printf '%s\n' chromium;; Firefox) printf '%s\n' firefox;; *) return 1;; esac
+        return
+    fi
+    case "$M:$1" in
+        apt-get:Chromium) printf '%s\n' chromium chromium-browser;;
+        apt-get:Firefox) if [[ $ID_DIST == ubuntu ]]; then printf '%s\n' firefox firefox-esr; else printf '%s\n' firefox-esr firefox; fi;;
+        zypper:Firefox) printf '%s\n' MozillaFirefox MozillaFirefox-esr firefox;;
+        emerge:Firefox) printf '%s\n' www-client/firefox-bin www-client/firefox;;
+        emerge:Chromium) printf '%s\n' www-client/chromium;;
+        slackpkg:Chromium) printf '%s\n' chromium chromium-browser;;
+        slackpkg:Firefox) printf '%s\n' mozilla-firefox;;
+        *:Firefox) printf '%s\n' firefox firefox-esr;;
+        *:Chromium) printf '%s\n' chromium chromium-browser;;
+    esac
+}
+browser_ready(){
+    local name=$1 app p exe
+    case $name in Chromium) app=chromium; set -- chromium chromium-browser;; Firefox) app=firefox; set -- firefox firefox-esr;; esac
+    if command -v snap >/dev/null && snap list "$app" >/dev/null 2>&1 && [[ -x /snap/bin/$app ]]; then return 0; fi
+    if command -v flatpak >/dev/null; then
+        case $name in Chromium) p=org.chromium.Chromium;; Firefox) p=org.mozilla.firefox;; esac
+        flatpak info "$p" >/dev/null 2>&1 && return 0
+    fi
+    while IFS= read -r p; do
+        installed "$p" || continue
+        # Um pacote de transição Ubuntu não comprova a instalação do snap.
+        if [[ $M == apt-get ]] && dpkg-query -W -f='${Description}' "$p" 2>/dev/null | grep -qi 'transitional package.*snap'; then continue; fi
+        for exe in "$@"; do command -v "$exe" >/dev/null 2>&1 && return 0; done
+    done < <(browser_candidates "$name")
+    return 1
+}
+browser_search(){
+    local term=$1
+    case $M in
+        apt-get) run apt-cache search --names-only "$term";;
+        dnf|dnf5|yum) run "$M" search "$term";;
+        pacman) run pacman -Ss "$term";;
+        zypper) run zypper --non-interactive search --type package "$term";;
+        apk) run apk search "$term";;
+        xbps-install) run xbps-query -Rs "$term";;
+        emerge) run emerge --search "$term";;
+        slackpkg) run sudo slackpkg -batch=on -default_answer=y search "$term";;
+        *) return 1;;
+    esac
+}
+browser_snap(){
+    local app=$1
+    log "Ubuntu: instalação oficial Snap de $app, sem pacote intermediário."
+    if ! command -v snap >/dev/null; then ensure snapd || return 1; fi
+    command -v snap >/dev/null || return 1
+    if [[ $INIT == systemd ]]; then
+        run sudo systemctl enable --now snapd.socket || return 1
+        run sudo systemctl start snapd.service || return 1
+    fi
+    if command -v timeout >/dev/null; then run timeout 180 snap wait system seed.loaded || return 1; else run snap wait system seed.loaded || return 1; fi
+    if snap list "$app" >/dev/null 2>&1; then log "Preservado: $app (Snap)"; return 0; fi
+    run sudo snap install "$app" && snap list "$app" >/dev/null 2>&1
+}
+browser_native(){
+    local name=$1 p
+    while IFS= read -r p; do
+        [[ -n $p ]] || continue
+        if ! available "$p"; then continue; fi
+        if [[ $M == apt-get ]] && apt-cache show "$p" 2>/dev/null | grep -qi 'transitional package.*snap'; then
+            if [[ $DIST_ORIGINAL == ubuntu ]]; then browser_snap "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" && browser_ready "$name" && return 0; fi
+            log "[ALERTA] $p é uma transição Snap; não será confundido com navegador instalado."
+            continue
+        fi
+        if installed "$p"; then
+            log "[ALERTA] $p presente, mas navegador não validado."
+            continue
+        fi
+        if install "$p" && browser_ready "$name"; then log "Instalado: $p"; return 0; fi
+    done < <(browser_candidates "$name")
+    return 1
+}
+browser_flatpak(){
+    local name=$1 app
+    case $name in Chromium) app=org.chromium.Chromium;; Firefox) app=org.mozilla.firefox;; esac
+    # Flathub: alternativa assinada, explicitamente identificada no LOG.
+    if ! command -v flatpak >/dev/null; then
+        if [[ $M == emerge ]]; then available sys-apps/flatpak && install sys-apps/flatpak || return 1; else available flatpak && install flatpak || return 1; fi
+    fi
+    command -v flatpak >/dev/null || return 1
+    if ! flatpak --system remotes --columns=name | grep -Fxq flathub; then
+        log "[ALERTA] Catálogo nativo insuficiente; adicionando Flathub, fonte alternativa não pertencente à distribuição."
+        run sudo flatpak remote-add --system --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo || return 1
+    fi
+    if flatpak --system remote-info flathub "$app" >/dev/null 2>&1; then
+        log "Fonte alternativa configurada: Flathub (não é repositório nativo da distro)."
+        run sudo flatpak install --system --noninteractive -y flathub "$app" && browser_ready "$name" && { log "Instalado: $app (Flatpak)"; return 0; }
+    fi
+    return 1
+}
+browser_operation(){
+    local name=$1 term result=1 started=$SECONDS ELAPSED=0 LAUNCH='Não solicitada' BROWSER_UNATTENDED=1
+    case $name in Chromium) term=chromium;; Firefox) term=firefox;; *) return 1;; esac
+    LOG=$(new_log 'Instalação / configuração') || return 1
+    panel_begin "EXECUÇÃO - $name" 5
+    stage 0 'Identificando distribuição, arquitetura e gerenciador'
+    log "Operação: $name | $DIST_ORIGINAL $VERSION_DIST | $M | $(uname -m)"
+    repo_attempted=0
+    # Sudo autenticado antes das instalações; os comandos internos não pedem senha.
+    if ! sudo -v; then log '[ERRO] Autenticação administrativa indisponível.'; panel_finish 1 'Resultado da execução'; execution_summary "$name" 1; return 0; fi
+    sudo(){ command sudo -n "$@" </dev/null; }
+    stage 20 'Verificando instalação existente e dependências'
+    if [[ -n $M ]] && browser_ready "$name"; then result=0; log "Preservado: $name"; fi
+    stage 40 'Consultando catálogo nativo e instalando pacote'
+    if ((result)) && [[ -n $M ]]; then
+        if [[ $DIST_ORIGINAL == ubuntu && $M == apt-get ]]; then
+            if browser_snap "$term" && browser_ready "$name"; then result=0; log "Instalado: $name (Snap)"; fi
+        fi
+        if ((result)) && browser_native "$name"; then result=0; fi
+    else log 'Instalação dispensada: navegador já presente ou gerenciador indisponível.'; fi
+    stage 60 'Resolvendo ausências e consultando fontes alternativas'
+    if ((result)) && [[ -n $M ]]; then
+        browser_search "$term" || :
+        if browser_native "$name"; then result=0; else
+            repo_fallback || :
+            browser_search "$term" || :
+            if browser_native "$name" || browser_flatpak "$name"; then result=0; fi
+        fi
+    else log 'Nenhum download adicional necessário.'; fi
+    stage 80 'Validando instalação e executável'
+    if ((result==0)) && browser_ready "$name"; then log "Auditoria: $name instalado e localizado."
+    else result=1; log "[ERRO] $name não validado nas fontes compatíveis configuradas; consulte os erros e alertas acima."; fi
+    unset -f sudo
+    panel_finish "$result" 'Resultado da execução'
+    ELAPSED=$((SECONDS-started))
+    execution_summary "$name" "$result"
+    return 0
+}
+
 operation(){
     local name=$1 result=0 SERVER_RC=125 RDP_PORT=3389 ROLE=${2:-} LAUNCH='Não executada' started=$SECONDS ELAPSED=0
     LOG=$(new_log "Instalação / configuração") || { printf '%s\n' 'Falha ao criar LOG'; return; }
@@ -1839,4 +2021,4 @@ log_catalog(){
         fi
     done
 }
-while :; do [[ -n $C ]] && printf '\033[2J\033[H'; menu; printf '\nSelecione uma opção [0-9]: '; read -r n || exit; printf '\n'; case $n in 1) operation XRDP LOCAL;; 2) operation XRDP VM;; 3) operation Remmina;; 4) operation FreeRDP;; 5) operation RDesktop;; 6) log_catalog;; 7) LOG=$PREP; preparation_summary;; 8) manual_screen;; 9) open_program_documentation;; 0) exit;; esac; done
+while :; do [[ -n $C ]] && printf '\033[2J\033[H'; menu; printf '\nSelecione uma opção [0-11]: '; read -r n || exit; printf '\n'; case $n in 1) operation XRDP LOCAL;; 2) operation XRDP VM;; 3) operation Remmina;; 4) operation FreeRDP;; 5) operation RDesktop;; 6) log_catalog;; 7) LOG=$PREP; preparation_summary;; 8) manual_screen;; 9) browser_operation Chromium;; 10) browser_operation Firefox;; 11) open_program_documentation;; 0) exit;; esac; done
