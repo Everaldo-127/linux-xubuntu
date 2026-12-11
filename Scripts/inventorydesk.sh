@@ -1154,82 +1154,83 @@ dmi_sys_field() {
   printf '%s' "$_v"
 }
 fmt_temp() {
-  _raw=$(printf '%s' "$1" | tr -d ' +°C' | tr ',' '.')
-  case "$_raw" in ''|*[!0-9.]*) return 1 ;; esac
-  _int=$(printf '%s' "$_raw" | cut -d. -f1)
-  if [ -z "$_int" ]; then return 1; fi
-  if [ "$_int" -gt 1000 ]; then _int=$(( _int / 1000 )); fi
-  if [ "$_int" -lt -50 ] || [ "$_int" -gt 150 ]; then return 1; fi
-  printf '%s°C' "$_int"
+  LC_ALL=C awk -v v="$1" -v unit="${2:-C}" 'BEGIN {
+    if(v !~ /^[-+]?[0-9]+([.][0-9]+)?$/) exit 1
+    if(unit=="mC") v/=1000
+    if(v < -50 || v > 150) exit 1
+    printf "%.1f°C",v
+  }'
 }
+# Classifica apenas sensores cujo driver/rótulo identifica o componente.
+# Não atribui automaticamente temp1, temp2 ou acpitz à CPU/placa.
 collect_temps() {
-  TEMP_CPU="N/A"; TEMP_GPU="N/A"; TEMP_DISK="N/A"; TEMP_BOARD="N/A"
-  _sensors_out=""
-  if command -v sensors >/dev/null 2>&1; then _sensors_out=$(LC_ALL=C sensors 2>/dev/null); fi
-  if [ -n "$_sensors_out" ]; then
-    for _pat in "Package id 0" "Tctl" "Tdie" "Core 0" "temp1"; do
-      _cpu=$(printf '%s' "$_sensors_out" | grep -i -F "$_pat" | head -n 1 | grep -o -E "[-+][0-9]+(\.[0-9]+)?" | head -n 1)
-      if [ -n "$_cpu" ]; then TEMP_CPU=$(fmt_temp "$_cpu" || printf 'N/A'); break; fi
-    done
-    for _pat in "edge" "junction"; do
-      _gpu=$(printf '%s' "$_sensors_out" | grep -i -E "$_pat:" | head -n 1 | grep -o -E "[-+][0-9]+(\.[0-9]+)?" | head -n 1)
-      if [ -n "$_gpu" ]; then TEMP_GPU=$(fmt_temp "$_gpu" || printf 'N/A'); break; fi
-    done
-    for _pat in "SYSTIN" "Motherboard" "MB Temp" "temp2" "temp3"; do
-      _brd=$(printf '%s' "$_sensors_out" | grep -i -F "$_pat" | head -n 1 | grep -o -E "[-+][0-9]+(\.[0-9]+)?" | head -n 1)
-      if [ -n "$_brd" ]; then TEMP_BOARD=$(fmt_temp "$_brd" || printf 'N/A'); break; fi
-    done
-  fi
-  if [ "$TEMP_GPU" = "N/A" ] && command -v nvidia-smi >/dev/null 2>&1; then
-    _ng=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader 2>/dev/null | head -n 1 | grep -o -E "[0-9]+(\.[0-9]+)?" | head -n 1)
-    if [ -n "$_ng" ]; then TEMP_GPU=$(fmt_temp "$_ng" || printf 'N/A'); fi
-  fi
-  if [ -d /sys/class/thermal ]; then
-    for _z in /sys/class/thermal/thermal_zone*; do
-      if [ ! -f "$_z/temp" ] || [ ! -f "$_z/type" ]; then continue; fi
-      _zt=$(cat "$_z/type" 2>/dev/null); _zv=$(cat "$_z/temp" 2>/dev/null)
-      _fmt=$(fmt_temp "$_zv" || printf '')
-      if [ -z "$_fmt" ]; then continue; fi
-      case "$_zt" in
-        *cpu*|*CPU*|*x86*|*acpitz*|*thermal*)
-          if [ "$TEMP_CPU" = "N/A" ]; then TEMP_CPU="$_fmt"; fi ;;
-        *gpu*|*GPU*|*radeon*|*amdgpu*|*nouveau*|*nvidia*)
-          if [ "$TEMP_GPU" = "N/A" ]; then TEMP_GPU="$_fmt"; fi ;;
-        *board*|*sys*|*pch*|*skin*)
-          if [ "$TEMP_BOARD" = "N/A" ]; then TEMP_BOARD="$_fmt"; fi ;;
+  local h f name label category val best source z raw
+  TEMP_CPU="Sensor não disponível"; TEMP_GPU="$TEMP_CPU"; TEMP_DISK="$TEMP_CPU"; TEMP_BOARD="$TEMP_CPU"
+  for h in /sys/class/hwmon/hwmon*; do
+    [ -r "$h/name" ] || continue
+    name=$(cat "$h/name" 2>/dev/null)
+    for f in "$h"/temp*_input; do
+      [ -r "$f" ] || continue
+      label=$(cat "${f%_input}_label" 2>/dev/null)
+      case "$name:$label" in
+        coretemp:*|k10temp:*|zenpower:*|cpu_thermal:*|cputemp:*) category=CPU;;
+        amdgpu:*|nouveau:*|nvidia:*|radeon:*|i915:*|xe:*) category=GPU;;
+        nvme:*|drivetemp:*) category=DISK;;
+        *:SYSTIN|*:Motherboard|*:System|*:MB\ Temp|pch_*:*) category=BOARD;;
+        *) continue;;
       esac
+      raw=$(cat "$f" 2>/dev/null)
+      val=$(fmt_temp "$raw" mC) || continue
+      temp_record "$category" "$val" "$name${label:+ / $label}"
     done
+  done
+  for z in /sys/class/thermal/thermal_zone*; do
+    [ -r "$z/type" ] && [ -r "$z/temp" ] || continue
+    name=$(cat "$z/type" 2>/dev/null)
+    case "$name" in *cpu*|x86_pkg_temp) category=CPU;; *gpu*) category=GPU;; *pch*|*board*) category=BOARD;; *) continue;; esac
+    val=$(fmt_temp "$(cat "$z/temp" 2>/dev/null)" mC) || continue
+    temp_record "$category" "$val" "$name"
+  done
+  if command -v sensors >/dev/null 2>&1; then
+    while IFS='|' read -r category raw source; do
+      val=$(fmt_temp "$raw") || continue
+      temp_record "$category" "$val" "$source"
+    done <<EOF_SENSORS
+$(LC_ALL=C bounded sensors 2>/dev/null | awk '
+  /^[^[:space:]:]+-[^[:space:]:]+$/ {chip=$0}
+  /:/ && match($0,/[-+]?[0-9]+([.][0-9]+)?°C/) {
+    v=substr($0,RSTART,RLENGTH); sub(/°C/,"",v)
+    label=$0; sub(/:.*/,"",label)
+    k=""
+    if(chip ~ /^(coretemp|k10temp|zenpower|cpu_thermal)-/) k="CPU"
+    else if(chip ~ /^(amdgpu|nouveau|nvidia|radeon|i915|xe)-/) k="GPU"
+    else if(chip ~ /^(nvme|drivetemp)-/) k="DISK"
+    else if(label ~ /^(SYSTIN|Motherboard|MB Temp|System)$/ || chip ~ /^pch_/) k="BOARD"
+    if(k!="") print k "|" v "|" chip " / " label
+  }')
+EOF_SENSORS
   fi
-  if [ -d /sys/class/hwmon ]; then
-    for _h in /sys/class/hwmon/hwmon*; do
-      if [ ! -f "$_h/name" ]; then continue; fi
-      _hn=$(cat "$_h/name" 2>/dev/null)
-      for _tf in "$_h"/temp*_input; do
-        if [ ! -f "$_tf" ]; then continue; fi
-        _tv=$(cat "$_tf" 2>/dev/null); _fmt=$(fmt_temp "$_tv" || printf '')
-        if [ -z "$_fmt" ]; then continue; fi
-        case "$_hn" in
-          *coretemp*|*k10temp*|*zenpower*|*cpu_thermal*|*acpitz*)
-            if [ "$TEMP_CPU" = "N/A" ]; then TEMP_CPU="$_fmt"; fi ;;
-          *amdgpu*|*nouveau*|*nvidia*|*radeon*)
-            if [ "$TEMP_GPU" = "N/A" ]; then TEMP_GPU="$_fmt"; fi ;;
-          *nvme*|*ata*|*drivetemp*|*sata*)
-            if [ "$TEMP_DISK" = "N/A" ]; then TEMP_DISK="$_fmt"; fi ;;
-          *nct*|*it87*|*w836*|*jc42*|*lm75*|*tmp*|*sht*|*pch*)
-            if [ "$TEMP_BOARD" = "N/A" ]; then TEMP_BOARD="$_fmt"; fi ;;
-        esac
-      done
-    done
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    while read -r raw; do val=$(fmt_temp "$raw") && temp_record GPU "$val" nvidia-smi; done <<EOF_GPU
+$(LC_ALL=C bounded nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null)
+EOF_GPU
   fi
-  if [ "$TEMP_DISK" = "N/A" ] && [ -n "$BOOT_DISK" ] && [ "$BOOT_DISK" != "N/A" ]; then
-    if command -v smartctl >/dev/null 2>&1; then
-      _sd=$(LC_ALL=C bounded $SUDO_CMD smartctl -A "$BOOT_DISK" 2>/dev/null | grep -i -E "Temperature_Celsius|Temperature:|Composite Temperature" | head -n 1 | grep -o -E "[0-9]+(\.[0-9]+)?" | tail -n 1)
-      if [ -n "$_sd" ]; then TEMP_DISK=$(fmt_temp "$_sd" || printf 'N/A'); fi
-    fi
-    if [ "$TEMP_DISK" = "N/A" ] && command -v hddtemp >/dev/null 2>&1; then
-      _hd=$(LC_ALL=C bounded $SUDO_CMD hddtemp -n "$BOOT_DISK" 2>/dev/null | tr -d ' \n')
-      if [ -n "$_hd" ]; then TEMP_DISK=$(fmt_temp "$_hd" || printf 'N/A'); fi
-    fi
+  if command -v smartctl >/dev/null 2>&1 && [ -b "$BOOT_DISK" ]; then
+    raw=$(LC_ALL=C bounded $SUDO_CMD smartctl -A "$BOOT_DISK" 2>/dev/null | awk '
+      /^Temperature:[[:space:]]/ {print $2; exit}
+      $2=="Temperature_Celsius" || $2=="Airflow_Temperature_Cel" {print $10; exit}
+      /^Current Drive Temperature:/ {print $4; exit}')
+    val=$(fmt_temp "$raw") && temp_record DISK "$val" "SMART $BOOT_DISK"
+  fi
+}
+temp_record() {
+  local category=$1 value=$2 source=$3 old
+  case "$category" in CPU) old=$TEMP_CPU;; GPU) old=$TEMP_GPU;; DISK) old=$TEMP_DISK;; BOARD) old=$TEMP_BOARD;; *) return;; esac
+  if LC_ALL=C awk -v n="${value%%°*}" -v o="${old%%°*}" 'BEGIN {exit !(o !~ /^[-+]?[0-9]/ || n+0>o+0)}'; then
+    case "$category" in
+      CPU) TEMP_CPU="$value ($source)";; GPU) TEMP_GPU="$value ($source)";;
+      DISK) TEMP_DISK="$value ($source)";; BOARD) TEMP_BOARD="$value ($source)";;
+    esac
   fi
 }
 [ "$CURSOR_ENABLED" = 0 ] || clear 2>/dev/null
@@ -1444,13 +1445,7 @@ fi
 DISPLAY_VAL="${DISPLAY:-${WAYLAND_DISPLAY:-N/A}}"
 if [ "$SESSION_TYPE_VAL" = "wayland" ] && [ -n "$WAYLAND_DISPLAY" ]; then DISPLAY_VAL="$WAYLAND_DISPLAY"; fi
 DE_VAL=$(printf '%s' "$DE_VAL" | cut -c 1-22); SESSION_TYPE_VAL=$(printf '%s' "$SESSION_TYPE_VAL" | cut -c 1-22); DISPLAY_VAL=$(printf '%s' "$DISPLAY_VAL" | cut -c 1-22)
-if command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then FW="nftables ativo";
-elif command -v iptables >/dev/null 2>&1 && iptables -L >/dev/null 2>&1; then FW="iptables ativo";
-elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q active; then FW="ufw ativo";
-else
-  ensure_tool nft
-  if command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then FW="nftables ativo"; else FW="nao detectado"; fi
-fi
+FW="NÃO VERIFICADO"
 ensure_tools pidof getenforce
 if command -v pidof >/dev/null 2>&1 && pidof systemd >/dev/null 2>&1; then INIT_SYS="systemd";
 elif [ -d /etc/init.d ]; then INIT_SYS="sysvinit"; else INIT_SYS="desconhecido"; fi
@@ -1546,6 +1541,22 @@ CPU_DISPLAY=$(printf '%s' "$CPU_MODEL" | sed -e 's/(R)//g' -e 's/(TM)//g' -e 's/
 CPU_CORES=$(grep -c '^processor' /proc/cpuinfo)
 if [ -z "$CPU_CORES" ] || [ "$CPU_CORES" = "0" ]; then CPU_CORES=$(LC_ALL=C lscpu 2>/dev/null | grep -i "^CPU(s):" | awk '{print $2}'); fi
 CPU_GEN=$(get_cpu_gen "$CPU_MODEL")
+CPU_TYPE="Uso não identificado pelo modelo"
+case "$CPU_MODEL" in
+  *Xeon*|*EPYC*|*Opteron*) CPU_TYPE="Servidor / estação de trabalho";;
+  *Threadripper*) CPU_TYPE="Estação de trabalho / processamento paralelo";;
+  *Core*|*Ryzen*|*Athlon*|*Pentium*|*Celeron*|*Core\ 2*) CPU_TYPE="Uso pessoal / desktop ou notebook (série comercial)";;
+  *Atom*) CPU_TYPE="Baixo consumo / embarcado";;
+  *Cortex*|*ARM*|*AArch64*) CPU_TYPE="ARM / aplicação conforme plataforma";;
+esac
+CPU_TOPO=$(LC_ALL=C lscpu 2>/dev/null)
+CPU_THREADS="$CPU_CORES"
+CPU_PHYSICAL=$(LC_ALL=C lscpu -p=SOCKET,CORE 2>/dev/null | awk -F, '!/^#/ && $1~/^[0-9]+$/ && $2~/^[0-9]+$/ {a[$1 FS $2]=1} END {for(k in a)n++; if(n)print n}')
+CPU_CORES="${CPU_PHYSICAL:-Não informado}"
+case "$ENV_VIRT" in vm:*|container) CPU_CORES="${CPU_CORES} (topologia visível)";; esac
+CPU_MAX_MHZ=$(printf '%s\n' "$CPU_TOPO" | awk -F: '/^CPU max MHz:/ {gsub(/^[[:space:]]+/,"",$2); print $2 " MHz"; exit}')
+CPU_MAX_MHZ="${CPU_MAX_MHZ:-Não informado}"
+
 FIRMWARE_VENDOR=$(dmi_field "Vendor" "bios_vendor")
 if [ "$FIRMWARE_VENDOR" = "N/A" ]; then FIRMWARE_VENDOR=$(clean_dmi "$(printf '%s' "$_INXI" | grep -i "UEFI\|BIOS" | head -n 1 | sed 's/.*UEFI:[[:space:]]*//;s/.*BIOS:[[:space:]]*//')"); fi
 FIRMWARE_VER=$(dmi_field "Version" "bios_version")
@@ -1704,133 +1715,181 @@ ensure_tools ip hostname curl
 NET_PRIMARY_EARLY=$(ip route show default 2>/dev/null | awk '{print $5}' | head -n 1)
 NET_IP_EARLY=$(ip -4 -o addr show "$NET_PRIMARY_EARLY" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)
 if [ -z "$NET_IP_EARLY" ]; then NET_IP_EARLY=$(hostname -I 2>/dev/null | awk '{print $1}'); fi
-ensure_tool nmap; ensure_tool ufw; ensure_tool ss; ensure_tool lsof
-NMAP_OPTS="-sS -sU -sV -p- --open -T4 --host-timeout 4s"
-if [ "$ENV_PRIV" = none ] || [ "$SUDO_CMD" = false ]; then NMAP_OPTS="-sT -sV -p- --open -T4 --host-timeout 4s"; fi
-NMAP_CMD="nmap $NMAP_OPTS 127.0.0.1"; [ "${INVENTORY_FULL_SCAN:-0}" = 1 ] || NMAP_CMD="Nmap opcional: INVENTORY_FULL_SCAN=1"; UFW_CMD="ufw status"; SS_CMD="ss -tulnp"; PORTS_LINES=()
-if [ "$CHECK_MODE" = "0" ] && [ "${INVENTORY_FULL_SCAN:-0}" = 1 ] && command -v nmap >/dev/null 2>&1; then
-  _nmap_out=$(bounded ${SUDO_CMD/false/} nmap $NMAP_OPTS 127.0.0.1 2>/dev/null)
-  while IFS= read -r _pl; do
-    case "$_pl" in
-      *"/tcp open"*|*"/udp open"*)
-        _portproto=$(printf '%s' "$_pl" | awk '{print $1}'); _svc=$(printf '%s' "$_pl" | awk '{print $3}')
-        if [ -z "$_svc" ]; then _svc="open"; fi
-        add_port_unique "$_portproto" "$_svc" ;;
-    esac
-  done <<EOF_NMAP
-$_nmap_out
-EOF_NMAP
-  if [ -n "$NET_IP_EARLY" ] && [ "$NET_IP_EARLY" != "127.0.0.1" ]; then
-    _nmap_out2=$(bounded ${SUDO_CMD/false/} nmap $NMAP_OPTS "$NET_IP_EARLY" 2>/dev/null)
-    while IFS= read -r _pl; do
-      case "$_pl" in
-        *"/tcp open"*|*"/udp open"*)
-          _portproto=$(printf '%s' "$_pl" | awk '{print $1}'); _svc=$(printf '%s' "$_pl" | awk '{print $3}')
-          if [ -z "$_svc" ]; then _svc="open"; fi
-          add_port_unique "$_portproto" "$_svc" ;;
-      esac
-    done <<EOF_NMAP2
-$_nmap_out2
-EOF_NMAP2
-  fi
-fi
+ensure_tool ss; ensure_tool lsof
+NMAP_CMD="Sockets locais (ss)"; UFW_CMD="ufw status"; SS_CMD="ss -H -lntup"
+# Sockets locais: uma entrada por protocolo/porta; todos os processos visíveis.
+# /etc/services é apenas uma referência, nunca prova a identidade do processo.
+PORTS_LINES=()
 if command -v ss >/dev/null 2>&1; then
-  _ss_out=$(ss -tulnp 2>/dev/null | tail -n +2)
-  while IFS= read -r _sl; do
-    _proto=$(printf '%s' "$_sl" | awk '{print $1}'); _local=$(printf '%s' "$_sl" | awk '{print $5}')
-    _port=$(printf '%s' "$_local" | sed 's/.*://' | tr -d '[]')
-    case "$_port" in ''|*[!0-9]*) continue ;; esac
-    _ps="tcp"; case "$_proto" in *udp*|*UDP*|*u*) _ps="udp" ;; esac
-    _proc=$(printf '%s' "$_sl" | grep -o '"[^"]*"' | head -n 1 | tr -d '"')
-    if [ -n "$_proc" ]; then
-      case "$_proc" in *apache*|*httpd*) add_port_unique "$_port/$_ps" "http" ;; *nginx*) add_port_unique "$_port/$_ps" "http" ;; *) add_port_unique "$_port/$_ps" "ss" ;; esac
-    else add_port_unique "$_port/$_ps" "ss"; fi
-  done <<EOF_SS
-$_ss_out
-EOF_SS
-  _ss_out2=$(ss -tnp 2>/dev/null | tail -n +2)
-  while IFS= read -r _sl; do
-    _local=$(printf '%s' "$_sl" | awk '{print $4}')
-    _port=$(printf '%s' "$_local" | sed 's/.*://' | tr -d '[]')
-    case "$_port" in ''|*[!0-9]*) continue ;; esac
-    add_port_unique "$_port/tcp" "ss"
-  done <<EOF_SS2
-$_ss_out2
-EOF_SS2
+  _socket_data=$(LC_ALL=C bounded $SUDO_CMD ss -H -lntup 2>/dev/null) || _socket_data=$(LC_ALL=C bounded ss -H -lntup 2>/dev/null)
+  _socket_rc=$?
+else _socket_rc=1; fi
+if [ "$_socket_rc" = 0 ]; then
+  while IFS= read -r _entry; do
+    [ -n "$_entry" ] && PORTS_LINES[${#PORTS_LINES[@]}]="$_entry"
+  done <<EOF_SOCKETS
+$(printf '%s\n' "$_socket_data" | awk '
+  $1 ~ /^(tcp|udp)$/ {
+    n=split($5,a,":"); port=a[n]; if(port !~ /^[0-9]+$/) next
+    k=port "/" $1; if(!seen[k]++) {order[++count]=k}
+    tail=$0
+    while(match(tail, /"[^"]+"/)) {
+      proc=substr(tail,RSTART+1,RLENGTH-2)
+      if(!names[k,proc]++) processes[k]=processes[k] (processes[k]?", ":"") proc
+      tail=substr(tail,RSTART+RLENGTH)
+    }
+  }
+  END {for(i=1;i<=count;i++){k=order[i]; print k " - " (processes[k]?processes[k]:"Processo não identificado")}}' | sort -n)
+EOF_SOCKETS
+else
+  # Fallback sem identificação de PID - não atribui nomes por mera porta.
+  for _pf in /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
+    [ -r "$_pf" ] || continue
+    case "$_pf" in *tcp*) _proto=tcp;; *) _proto=udp;; esac
+    while read -r _hexport _st; do
+      [ "$_proto" = udp ] || [ "$_st" = 0A ] || continue
+      case "$_hexport" in ''|*[!0-9A-Fa-f]*) continue;; esac
+      _pp="$((16#$_hexport))/$_proto"
+      _found=0
+      for _entry in "${PORTS_LINES[@]}"; do [ "${_entry%% *}" != "$_pp" ] || _found=1; done
+      [ "$_found" = 1 ] || PORTS_LINES[${#PORTS_LINES[@]}]="$_pp - Processo não identificado"
+    done <<EOF_PROC
+$(awk 'NR>1 {split($2,a,":"); print a[2],$4}' "$_pf")
+EOF_PROC
+  done
 fi
-for _pf in /proc/net/tcp /proc/net/tcp6; do
-  if [ -f "$_pf" ]; then
-    while IFS= read -r _nl; do
-      case "$_nl" in sl*|*local_address*) continue ;; esac
-      _la=$(printf '%s' "$_nl" | awk '{print $2}'); _st=$(printf '%s' "$_nl" | awk '{print $4}')
-      if [ "$_st" != "0A" ]; then continue; fi
-      _hexport=$(printf '%s' "$_la" | cut -d: -f2)
-      case "$_hexport" in ''|*[!0-9A-Fa-f]*) continue ;; esac
-      _decport=$(( 16#$_hexport ))
-      add_port_unique "$_decport/tcp" "proc"
-    done < "$_pf"
+# Consultas exclusivamente de leitura, sem iniciar ou modificar serviços.
+inventory_query() {
+  local result
+  # Locale dentro do sudo: status e nomes não dependem do idioma do desktop.
+  if [ "$SUDO_CMD" != false ] && result=$(bounded $SUDO_CMD env LC_ALL=C "$@" 2>/dev/null); then
+    printf '%s\n' "$result"
+  else LC_ALL=C bounded "$@" 2>/dev/null; fi
+}
+# Regras realmente conectadas a uma cadeia base, não apenas tabelas existentes.
+inventory_nft_state() {
+  python3 -c '
+import json,sys
+try:
+    objs=json.load(sys.stdin)["nftables"]
+    chains={}
+    rules={}
+    for item in objs:
+        c=item.get("chain")
+        if c:
+            k=(c.get("family"),c.get("table"),c.get("name"))
+            chains[k]=c
+        r=item.get("rule")
+        if r:
+            k=(r.get("family"),r.get("table"),r.get("chain"))
+            rules.setdefault(k,[]).append(r)
+    roots=[k for k,c in chains.items() if c.get("type")=="filter" and c.get("hook") in ("input","forward","output","ingress","egress")]
+    active=any(chains[k].get("policy") in ("drop","reject") or rules.get(k) for k in roots)
+    print("ATIVO" if active else "INATIVO")
+except (ValueError,KeyError,TypeError):
+    sys.exit(1)
+'
+}
+inventory_iptables_state() {
+  awk '
+    /^-P (INPUT|FORWARD|OUTPUT) (DROP|REJECT)/ {active=1}
+    /^-A (INPUT|FORWARD|OUTPUT) / {active=1}
+    END {print active ? "ATIVO" : "INATIVO"}'
+}
+inventory_firewall() {
+  local data state active=0 inactive=0 unknown=0 cmd
+  FW_UFW="Não instalado"; FW_FIREWALLD="Não instalado"
+  FW_NFT="Não instalado"; FW_IPT="Não instalado"
+  if command -v ufw >/dev/null 2>&1; then
+    if data=$(inventory_query ufw status); then
+      case "$(printf '%s\n' "$data" | awk -F: 'tolower($1)=="status" {gsub(/^[[:space:]]+|[[:space:]]+$/,"",$2); print tolower($2); exit}')" in
+        active|ativo) FW_UFW=ATIVO;; inactive|inativo) FW_UFW=INATIVO;; *) FW_UFW="NÃO VERIFICADO";;
+      esac
+    else FW_UFW="NÃO VERIFICADO"; fi
   fi
-done
-for _pf in /proc/net/udp /proc/net/udp6; do
-  if [ -f "$_pf" ]; then
-    while IFS= read -r _nl; do
-      case "$_nl" in sl*|*local_address*) continue ;; esac
-      _la=$(printf '%s' "$_nl" | awk '{print $2}')
-      _hexport=$(printf '%s' "$_la" | cut -d: -f2)
-      case "$_hexport" in ''|*[!0-9A-Fa-f]*) continue ;; esac
-      _decport=$(( 16#$_hexport ))
-      add_port_unique "$_decport/udp" "proc"
-    done < "$_pf"
-  fi
-done
-if command -v lsof >/dev/null 2>&1; then
-  _lsof_out=$(bounded lsof -i -P -n -sTCP:LISTEN 2>/dev/null | tail -n +2)
-  while IFS= read -r _ll; do
-    _name=$(printf '%s' "$_ll" | awk '{print $9}')
-    _port=$(printf '%s' "$_name" | sed 's/.*://' | tr -d '[]')
-    case "$_port" in ''|*[!0-9]*) continue ;; esac
-    _proc=$(printf '%s' "$_ll" | awk '{print $1}')
-    case "$_proc" in *apache*|*httpd*) add_port_unique "$_port/tcp" "http" ;; *nginx*) add_port_unique "$_port/tcp" "http" ;; *) add_port_unique "$_port/tcp" "lsof" ;; esac
-  done <<EOF_LSOF
-$_lsof_out
-EOF_LSOF
-  _lsof_udp=$(bounded lsof -iUDP -P -n 2>/dev/null | tail -n +2)
-  while IFS= read -r _ll; do
-    _name=$(printf '%s' "$_ll" | awk '{print $9}')
-    _port=$(printf '%s' "$_name" | sed 's/.*://' | tr -d '[]')
-    case "$_port" in ''|*[!0-9]*) continue ;; esac
-    add_port_unique "$_port/udp" "lsof"
-  done <<EOF_LSOFU
-$_lsof_udp
-EOF_LSOFU
-fi
-UFW_STATUS="nao instalado"
-if command -v ufw >/dev/null 2>&1; then
-  _ufw_stat=$(bounded $SUDO_CMD ufw status 2>/dev/null || ufw status 2>/dev/null)
-  if printf '%s' "$_ufw_stat" | grep -qi "Status: active"; then UFW_STATUS="ufw ativo";
-  elif printf '%s' "$_ufw_stat" | grep -qi "Status: inactive"; then UFW_STATUS="ufw inativo";
-  else UFW_STATUS="ufw desconhecido"; fi
-  _ufw_all="$_ufw_stat"
-  _ufw_all="$_ufw_all
-$(bounded $SUDO_CMD ufw status numbered 2>/dev/null || ufw status numbered 2>/dev/null)"
-  _ufw_all="$_ufw_all
-$(bounded $SUDO_CMD ufw show added 2>/dev/null || ufw show added 2>/dev/null)"
-  while IFS= read -r _ul; do
-    case "$_ul" in
-      *"ALLOW"*|*"allow"*|*"ufw allow"*)
-        _rest=$(printf '%s' "$_ul" | tr ',' ' ')
-        for _tok in $_rest; do
-          case "$_tok" in
-            [0-9]*/tcp|[0-9]*/udp) add_port_unique "$_tok" "ufw" ;;
-            [0-9]*":"[0-9]*"/tcp"|[0-9]*":"[0-9]*"/udp") add_port_unique "$_tok" "ufw" ;;
-            [0-9]*) case "$_ul" in *"allow $_tok"*|*"allow  $_tok"*) add_port_unique "$_tok/tcp" "ufw" ;; esac ;;
-          esac
-        done ;;
+  if command -v firewall-cmd >/dev/null 2>&1; then
+    data=$(LC_ALL=C bounded firewall-cmd --state 2>/dev/null)
+    case "$data" in running) FW_FIREWALLD=ATIVO;; "not running") FW_FIREWALLD=INATIVO;;
+      *) if [ -d /run/systemd/system ] && LC_ALL=C systemctl is-active --quiet firewalld.service; then FW_FIREWALLD=ATIVO
+         elif [ -d /run/systemd/system ] && [ "$(LC_ALL=C systemctl show -p ActiveState --value firewalld.service 2>/dev/null)" = inactive ]; then FW_FIREWALLD=INATIVO
+         else FW_FIREWALLD="NÃO VERIFICADO"; fi;;
     esac
-  done <<EOF_UFW
-$_ufw_all
-EOF_UFW
-fi
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    if data=$(inventory_query nft -j list ruleset) && state=$(printf '%s\n' "$data" | inventory_nft_state); then FW_NFT=$state
+    else FW_NFT="NÃO VERIFICADO"; fi
+  fi
+  local ip_active=0 ip_inactive=0 ip_unknown=0
+  for cmd in iptables ip6tables; do
+    command -v "$cmd" >/dev/null 2>&1 || continue
+    if data=$(inventory_query "$cmd" -t filter -S) && [ -n "$data" ]; then
+      state=$(printf '%s\n' "$data" | inventory_iptables_state)
+      if [ "$state" = ATIVO ]; then ip_active=1; else ip_inactive=1; fi
+    else ip_unknown=1; fi
+  done
+  if [ "$ip_active" = 1 ]; then FW_IPT=ATIVO
+  elif [ "$ip_unknown" = 1 ]; then FW_IPT="NÃO VERIFICADO"
+  elif [ "$ip_inactive" = 1 ]; then FW_IPT=INATIVO; fi
+  for state in "$FW_UFW" "$FW_FIREWALLD" "$FW_NFT" "$FW_IPT"; do
+    case "$state" in ATIVO) active=1;; INATIVO) inactive=1;; "NÃO VERIFICADO") unknown=1;; esac
+  done
+  if [ "$active" = 1 ]; then FW=ATIVO
+  elif [ "$unknown" = 1 ]; then FW="NÃO VERIFICADO"
+  elif [ "$inactive" = 1 ] && { [ "$FW_NFT" = INATIVO ] || [ "$FW_IPT" = INATIVO ]; }; then FW=INATIVO
+  elif [ "$inactive" = 1 ]; then FW="NÃO VERIFICADO"
+  else FW="NÃO DETECTADO"; fi
+}
+inventory_service() {
+  local proc=$1 unit state loaded=0 checked=0 sockets="" status
+  shift
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    for unit in "$@"; do
+      state=$(LC_ALL=C bounded systemctl show "$unit" -p LoadState -p ActiveState 2>/dev/null) || continue
+      checked=1
+      if printf '%s\n' "$state" | grep -q '^LoadState=loaded$'; then
+        loaded=1
+        if printf '%s\n' "$state" | grep -q '^ActiveState=active$'; then
+          case "$unit" in *.socket) sockets="socket ativo";; *) printf '%s ATIVO\n' "$unit"; return;; esac
+        fi
+      fi
+    done
+  fi
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x "$proc" >/dev/null 2>&1; then printf '%s ATIVO\n' "$proc"; return; fi
+  if [ -n "$sockets" ]; then printf 'Sob demanda (socket ATIVO)\n'
+  elif [ "$loaded" = 1 ]; then printf 'INATIVO\n'
+  elif command -v "$proc" >/dev/null 2>&1 || [ -x "/usr/sbin/$proc" ]; then
+    if command -v pgrep >/dev/null 2>&1; then printf 'INATIVO\n'; else printf 'NÃO VERIFICADO\n'; fi
+  elif [ "$checked" = 1 ]; then printf 'Não detectado\n'
+  else printf 'Não detectado / não verificado\n'; fi
+}
+inventory_service_ports() {
+  local proc=$1 data
+  if ! command -v ss >/dev/null 2>&1; then printf 'NÃO VERIFICADO\n'; return; fi
+  data=$(inventory_query ss -H -ltnp) || { printf 'NÃO VERIFICADO\n'; return; }
+  data=$(printf '%s\n' "$data" | awk -v p="$proc" '(index($0,"\"" p "\"") || (p=="sshd" && index($0,"\"sshd-session\""))) {n=split($4,a,":"); if(a[n] ~ /^[0-9]+$/ && !seen[a[n]]++) printf "%s%s/tcp", sep,a[n]; sep=", "}')
+  printf '%s\n' "${data:-Não confirmada pelo processo}"
+}
+inventory_firewall
+UFW_STATUS="$FW"
+RDP_STATUS=$(inventory_service xrdp xrdp.service)
+RDP_SESMAN_STATUS=$(inventory_service xrdp-sesman xrdp-sesman.service)
+SSH_STATUS=$(inventory_service sshd ssh.service sshd.service ssh.socket sshd.socket)
+RDP_LISTEN=$(inventory_service_ports xrdp)
+SSH_LISTEN=$(inventory_service_ports sshd)
+case "$SSH_STATUS:$SSH_LISTEN" in
+  *socket*ATIVO*:*confirmada*)
+    for _unit in ssh.socket sshd.socket; do
+      LC_ALL=C systemctl is-active --quiet "$_unit" 2>/dev/null || continue
+      _socket_ports=$(LC_ALL=C systemctl show "$_unit" -p Listen --value 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /:[0-9]+$/ && $(i+1)=="(Stream)") {n=split($i,a,":"); print a[n] "/tcp"}}')
+      _verified=""
+      for _p in $_socket_ports; do
+        for _entry in "${PORTS_LINES[@]}"; do
+          if [ "${_entry%% *}" = "$_p" ]; then _verified="${_verified:+$_verified, }$_p"; fi
+        done
+      done
+      [ -z "$_verified" ] || SSH_LISTEN="$_verified (socket)"
+    done;;
+esac
 PORTS_TOTAL=${#PORTS_LINES[@]}
 PORTS_TCP=0; PORTS_UDP=0; _ci=0
 while [ "$_ci" -lt "${#PORTS_LINES[@]}" ]; do
@@ -1899,7 +1958,7 @@ if ip link show "$NET_PRIMARY" 2>/dev/null | grep -q "state UP"; then NET_ATIVO=
 ensure_tool systemctl
 mgr_ver() {
   if command -v "$1" >/dev/null 2>&1; then
-    _v=$("$1" --version 2>/dev/null | head -n 1 | cut -c 1-22)
+    _v=$(LC_ALL=C bounded "$1" --version 2>/dev/null | awk 'NF {print; exit}')
     if [ -z "$_v" ]; then _v="instalado"; fi
     printf '%s' "$_v"
   else printf 'nao instalado'; fi
@@ -2128,12 +2187,17 @@ else
   add_L " TCP: $PORTS_TCP" 0; add_L " UDP: $PORTS_UDP" 0; add_L " Firewall: $UFW_STATUS" 0
   add_L " Total: $PORTS_TOTAL" 0
 fi
+add_L " UFW: $FW_UFW" 0; add_L " Firewalld: $FW_FIREWALLD" 0; add_L " nftables: $FW_NFT" 0; add_L " iptables: $FW_IPT" 0
+add_L " RDP: $RDP_STATUS" 0; add_L " RDP porta: $RDP_LISTEN" 0
+add_L " RDP sesman: $RDP_SESMAN_STATUS" 0
+add_L " SSH: $SSH_STATUS" 0; add_L " SSH porta: $SSH_LISTEN" 0
 add_M "__TOP__" 3; add_M "02  HARDWARE" 1; add_M "__SEP__" 2
 add_M " Fabricante: ${VENDOR_V:-N/A}" 0
 add_M " Modelo: ${MODEL_V:-N/A}" 0
 add_M " CPU: ${CPU_DISPLAY:-N/A}" 0
 add_M " Geracao: $CPU_GEN" 0
 add_M " Nucleos: $CPU_CORES" 0
+add_M " Tipo CPU: $CPU_TYPE" 0; add_M " CPUs logicas: $CPU_THREADS" 0; add_M " Frequencia max: $CPU_MAX_MHZ" 0
 add_M " Disco: $BOOT_DISK_INFO" 0
 add_M " Video: $GPU_MODEL" 0
 add_M " SMART: $SMART_STATUS ($SMART_HOURS)" 0
@@ -2301,10 +2365,12 @@ done
   printf '01 PORTAS ABERTAS\n'
   if [ "$PORTS_TOTAL" -eq 0 ]; then printf 'Nenhuma porta aberta\n'; else _pi=0; while [ "$_pi" -lt "${#PORTS_LINES[@]}" ]; do printf 'Porta: %s\n' "${PORTS_LINES[$_pi]}"; _pi=$(( _pi + 1 )); done; fi
   printf 'TCP: %s\n' "$PORTS_TCP"; printf 'UDP: %s\n' "$PORTS_UDP"; printf 'Firewall: %s\n' "$UFW_STATUS"
-  printf 'Total: %s\n' "$PORTS_TOTAL"; printf '\n'
+  printf 'UFW: %s\nFirewalld: %s\nnftables: %s\niptables: %s\n' "$FW_UFW" "$FW_FIREWALLD" "$FW_NFT" "$FW_IPT"
+  printf 'RDP: %s\nRDP porta: %s\nRDP sesman: %s\nSSH: %s\nSSH porta: %s\n' "$RDP_STATUS" "$RDP_LISTEN" "$RDP_SESMAN_STATUS" "$SSH_STATUS" "$SSH_LISTEN"
+  printf 'Total: %s\n' "$PORTS_TOTAL"; printf '\n' 
   printf '02 HARDWARE\n'
   printf 'Fabricante: %s\n' "${VENDOR_V:-N/A}"; printf 'Modelo: %s\n' "${MODEL_V:-N/A}"; printf 'CPU: %s\n' "${CPU_DISPLAY:-N/A}"
-  printf 'Geracao: %s\n' "$CPU_GEN"; printf 'Nucleos: %s\n' "$CPU_CORES"; printf 'Disco: %s\n' "$BOOT_DISK_INFO"; printf 'Video: %s\n' "$GPU_MODEL"; printf 'SMART: %s (%s)\n' "$SMART_STATUS" "$SMART_HOURS"; if [ "$BAT_CAP" = "N/A" ]; then printf 'Bateria: N/A (sem bateria)\n'; else printf 'Bateria: %s (%s)\n' "$BAT_CAP" "$BAT_STATUS"; printf 'Saude Bateria: %s (Ciclos: %s)\n' "$BAT_HEALTH" "$BAT_CYCLES"; fi
+  printf 'Geracao: %s\n' "$CPU_GEN"; printf 'Nucleos: %s\nTipo CPU: %s\nCPUs logicas: %s\nFrequencia max: %s\n' "$CPU_CORES" "$CPU_TYPE" "$CPU_THREADS" "$CPU_MAX_MHZ"; printf 'Disco: %s\n' "$BOOT_DISK_INFO"; printf 'Video: %s\n' "$GPU_MODEL"; printf 'SMART: %s (%s)\n' "$SMART_STATUS" "$SMART_HOURS"; if [ "$BAT_CAP" = "N/A" ]; then printf 'Bateria: N/A (sem bateria)\n'; else printf 'Bateria: %s (%s)\n' "$BAT_CAP" "$BAT_STATUS"; printf 'Saude Bateria: %s (Ciclos: %s)\n' "$BAT_HEALTH" "$BAT_CYCLES"; fi
   printf 'Temperatura:\n'; printf 'CPU: %s\n' "$TEMP_CPU"; printf 'GPU: %s\n' "$TEMP_GPU"; printf 'Disco: %s\n' "$TEMP_DISK"; printf 'Placa: %s\n' "$TEMP_BOARD"
   printf 'Firmware: %s\n' "$FIRMWARE_VENDOR"; printf 'Versao Firmware: %s\n' "$FIRMWARE_VER"; printf 'Data Firmware: %s\n' "$FIRMWARE_DATE"
   printf 'Classe Firmware: %s\n' "$FIRMWARE_CLASS"; printf 'Revisao BIOS: %s\n' "$BIOS_REV"; printf 'Revisao Firmware: %s\n' "$FW_REV"
@@ -2412,6 +2478,10 @@ if [ "$WIFI_ATIVO" = "ATIVO" ]; then WIFI_BADGE='<span class="badge ok">ATIVO</s
   printf '<div class="row"><span class="k">TCP:</span><span class="v">%s</span></div>\n' "$PORTS_TCP"
   printf '<div class="row"><span class="k">UDP:</span><span class="v">%s</span></div>\n' "$PORTS_UDP"
   printf '<div class="row"><span class="k">Firewall:</span><span class="v">%s</span></div>\n' "$(html_esc "$UFW_STATUS")"
+  printf '<div class="row"><span class="k">UFW / Firewalld:</span><span class="v">%s / %s</span></div><div class="row"><span class="k">nftables / iptables:</span><span class="v">%s / %s</span></div>\n' "$(html_esc "$FW_UFW")" "$(html_esc "$FW_FIREWALLD")" "$(html_esc "$FW_NFT")" "$(html_esc "$FW_IPT")"
+  printf '<div class="row"><span class="k">RDP:</span><span class="v">%s | %s</span></div>\n' "$(html_esc "$RDP_STATUS")" "$(html_esc "$RDP_LISTEN")"
+  printf '<div class="row"><span class="k">RDP sesman:</span><span class="v">%s</span></div>\n' "$(html_esc "$RDP_SESMAN_STATUS")"
+  printf '<div class="row"><span class="k">SSH:</span><span class="v">%s | %s</span></div>\n' "$(html_esc "$SSH_STATUS")" "$(html_esc "$SSH_LISTEN")"
   printf '<div class="row"><span class="k">Total:</span><span class="v">%s</span></div></div>\n' "$PORTS_TOTAL"
   printf '<div class="card c2"><h2>02 &nbsp; HARDWARE</h2>\n'
   printf '<div class="row"><span class="k">Fabricante:</span><span class="v">%s</span></div>\n' "$(html_esc "${VENDOR_V:-N/A}")"
@@ -2419,6 +2489,7 @@ if [ "$WIFI_ATIVO" = "ATIVO" ]; then WIFI_BADGE='<span class="badge ok">ATIVO</s
   printf '<div class="row"><span class="k">CPU:</span><span class="v">%s</span></div>\n' "$(html_esc "${CPU_DISPLAY:-N/A}")"
   printf '<div class="row"><span class="k">Geracao:</span><span class="v">%s</span></div>\n' "$(html_esc "$CPU_GEN")"
   printf '<div class="row"><span class="k">Nucleos:</span><span class="v">%s</span></div>\n' "$(html_esc "$CPU_CORES")"
+  printf '<div class="row"><span class="k">Tipo CPU:</span><span class="v">%s</span></div><div class="row"><span class="k">CPUs lógicas:</span><span class="v">%s</span></div><div class="row"><span class="k">Frequência máx.:</span><span class="v">%s</span></div>\n' "$(html_esc "$CPU_TYPE")" "$(html_esc "$CPU_THREADS")" "$(html_esc "$CPU_MAX_MHZ")"
   printf '<div class="row"><span class="k">Disco:</span><span class="v">%s</span></div>\n' "$(html_esc "$BOOT_DISK_INFO")"
   printf '<div class="row"><span class="k">Video:</span><span class="v">%s</span></div>\n' "$(html_esc "$GPU_MODEL")"
   printf '<div class="row"><span class="k">SMART:</span><span class="v">%s (%s)</span></div>\n' "$(html_esc "$SMART_STATUS")" "$(html_esc "$SMART_HOURS")"
@@ -2578,6 +2649,8 @@ csv_safe() {
   printf '01 PORTAS ABERTAS;TCP;%s\n' "$(csv_safe "$PORTS_TCP")"
   printf '01 PORTAS ABERTAS;UDP;%s\n' "$(csv_safe "$PORTS_UDP")"
   printf '01 PORTAS ABERTAS;Firewall;%s\n' "$(csv_safe "$UFW_STATUS")"
+  printf '01 PORTAS ABERTAS;UFW;%s\n01 PORTAS ABERTAS;Firewalld;%s\n01 PORTAS ABERTAS;nftables;%s\n01 PORTAS ABERTAS;iptables;%s\n' "$(csv_safe "$FW_UFW")" "$(csv_safe "$FW_FIREWALLD")" "$(csv_safe "$FW_NFT")" "$(csv_safe "$FW_IPT")"
+  printf '01 PORTAS ABERTAS;RDP;%s\n01 PORTAS ABERTAS;RDP porta;%s\n01 PORTAS ABERTAS;RDP sesman;%s\n01 PORTAS ABERTAS;SSH;%s\n01 PORTAS ABERTAS;SSH porta;%s\n' "$(csv_safe "$RDP_STATUS")" "$(csv_safe "$RDP_LISTEN")" "$(csv_safe "$RDP_SESMAN_STATUS")" "$(csv_safe "$SSH_STATUS")" "$(csv_safe "$SSH_LISTEN")"
   printf '01 PORTAS ABERTAS;Total;%s\n' "$(csv_safe "$PORTS_TOTAL")"
   printf ';;\n'
   printf '02 HARDWARE;;\n'
@@ -2586,6 +2659,7 @@ csv_safe() {
   printf '02 HARDWARE;CPU;%s\n' "$(csv_safe "$CPU_DISPLAY")"
   printf '02 HARDWARE;Geracao;%s\n' "$(csv_safe "$CPU_GEN")"
   printf '02 HARDWARE;Nucleos;%s\n' "$(csv_safe "$CPU_CORES")"
+  printf '02 HARDWARE;Tipo CPU;%s\n02 HARDWARE;CPUs logicas;%s\n02 HARDWARE;Frequencia max;%s\n' "$(csv_safe "$CPU_TYPE")" "$(csv_safe "$CPU_THREADS")" "$(csv_safe "$CPU_MAX_MHZ")"
   printf '02 HARDWARE;Disco;%s\n' "$(csv_safe "$BOOT_DISK_INFO")"
   printf '02 HARDWARE;Video;%s\n' "$(csv_safe "$GPU_MODEL")"
   printf '02 HARDWARE;SMART;%s\n' "$(csv_safe "$SMART_STATUS ($SMART_HOURS)")"
@@ -2687,9 +2761,9 @@ json_esc() { printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '\001-\010\013\014\016
   printf '  "01 PORTAS ABERTAS": {"Porta": ['
   _pi=0; while [ "$_pi" -lt "${#PORTS_LINES[@]}" ]; do if [ "$_pi" -gt 0 ]; then printf ', '; fi; printf '"%s"' "$(json_esc "${PORTS_LINES[$_pi]}")"; _pi=$(( _pi + 1 )); done
   if [ "$PORTS_TOTAL" -eq 0 ]; then printf '"Nenhuma porta aberta"'; fi
-  printf '], "TCP": "%s", "UDP": "%s", "Firewall": "%s", "Total": "%s"},\n' "$(json_esc "$PORTS_TCP")" "$(json_esc "$PORTS_UDP")" "$(json_esc "$UFW_STATUS")" "$(json_esc "$PORTS_TOTAL")"
+  printf '], "TCP": "%s", "UDP": "%s", "Firewall": "%s", "UFW": "%s", "Firewalld": "%s", "nftables": "%s", "iptables": "%s", "Total": "%s", "RDP": "%s", "RDP porta": "%s", "RDP sesman": "%s", "SSH": "%s", "SSH porta": "%s"},\n' "$(json_esc "$PORTS_TCP")" "$(json_esc "$PORTS_UDP")" "$(json_esc "$UFW_STATUS")" "$(json_esc "$FW_UFW")" "$(json_esc "$FW_FIREWALLD")" "$(json_esc "$FW_NFT")" "$(json_esc "$FW_IPT")" "$(json_esc "$PORTS_TOTAL")" "$(json_esc "$RDP_STATUS")" "$(json_esc "$RDP_LISTEN")" "$(json_esc "$RDP_SESMAN_STATUS")" "$(json_esc "$SSH_STATUS")" "$(json_esc "$SSH_LISTEN")"
   if [ "$BAT_CAP" = "N/A" ]; then _bat_txt="N/A (sem bateria)"; _saude_txt=""; else _bat_txt="$BAT_CAP ($BAT_STATUS)"; _saude_txt="$BAT_HEALTH (Ciclos: $BAT_CYCLES)"; fi
-  printf '  "02 HARDWARE": {"Fabricante": "%s", "Modelo": "%s", "CPU": "%s", "Geracao": "%s", "Nucleos": "%s", "Disco": "%s", "Video": "%s", "SMART": "%s (%s)", "Bateria": "%s", "Saude Bateria": "%s", "Temperatura CPU": "%s", "Temperatura GPU": "%s", "Temperatura Disco": "%s", "Temperatura Placa": "%s", "Firmware": "%s", "Versao Firmware": "%s", "Data Firmware": "%s", "Classe Firmware": "%s", "Revisao BIOS": "%s", "Revisao Firmware": "%s", "ROM": "%s", "SMBIOS": "%s"},\n' "$(json_esc "$VENDOR_V")" "$(json_esc "$MODEL_V")" "$(json_esc "$CPU_DISPLAY")" "$(json_esc "$CPU_GEN")" "$(json_esc "$CPU_CORES")" "$(json_esc "$BOOT_DISK_INFO")" "$(json_esc "$GPU_MODEL")" "$(json_esc "$SMART_STATUS")" "$(json_esc "$SMART_HOURS")" "$(json_esc "$_bat_txt")" "$(json_esc "$_saude_txt")" "$(json_esc "$TEMP_CPU")" "$(json_esc "$TEMP_GPU")" "$(json_esc "$TEMP_DISK")" "$(json_esc "$TEMP_BOARD")" "$(json_esc "$FIRMWARE_VENDOR")" "$(json_esc "$FIRMWARE_VER")" "$(json_esc "$FIRMWARE_DATE")" "$(json_esc "$FIRMWARE_CLASS")" "$(json_esc "$BIOS_REV")" "$(json_esc "$FW_REV")" "$(json_esc "$ROM_SIZE")" "$(json_esc "$SMBIOS_VER")"
+  printf '  "02 HARDWARE": {"Fabricante": "%s", "Modelo": "%s", "CPU": "%s", "Geracao": "%s", "Nucleos": "%s", "Tipo CPU": "%s", "CPUs logicas": "%s", "Frequencia max": "%s", "Disco": "%s", "Video": "%s", "SMART": "%s (%s)", "Bateria": "%s", "Saude Bateria": "%s", "Temperatura CPU": "%s", "Temperatura GPU": "%s", "Temperatura Disco": "%s", "Temperatura Placa": "%s", "Firmware": "%s", "Versao Firmware": "%s", "Data Firmware": "%s", "Classe Firmware": "%s", "Revisao BIOS": "%s", "Revisao Firmware": "%s", "ROM": "%s", "SMBIOS": "%s"},\n' "$(json_esc "$VENDOR_V")" "$(json_esc "$MODEL_V")" "$(json_esc "$CPU_DISPLAY")" "$(json_esc "$CPU_GEN")" "$(json_esc "$CPU_CORES")" "$(json_esc "$CPU_TYPE")" "$(json_esc "$CPU_THREADS")" "$(json_esc "$CPU_MAX_MHZ")" "$(json_esc "$BOOT_DISK_INFO")" "$(json_esc "$GPU_MODEL")" "$(json_esc "$SMART_STATUS")" "$(json_esc "$SMART_HOURS")" "$(json_esc "$_bat_txt")" "$(json_esc "$_saude_txt")" "$(json_esc "$TEMP_CPU")" "$(json_esc "$TEMP_GPU")" "$(json_esc "$TEMP_DISK")" "$(json_esc "$TEMP_BOARD")" "$(json_esc "$FIRMWARE_VENDOR")" "$(json_esc "$FIRMWARE_VER")" "$(json_esc "$FIRMWARE_DATE")" "$(json_esc "$FIRMWARE_CLASS")" "$(json_esc "$BIOS_REV")" "$(json_esc "$FW_REV")" "$(json_esc "$ROM_SIZE")" "$(json_esc "$SMBIOS_VER")"
   printf '  "03 GERENCIADORES": {'
   for ((_mi=0; _mi<${#MANAGER_LABELS[@]}; _mi++)); do printf '"%s": "%s", ' "$(json_esc "${MANAGER_LABELS[$_mi]}")" "$(json_esc "${MANAGER_VALUES[$_mi]}")"; done
   printf '"Browser": ['
@@ -2842,7 +2916,7 @@ REPORT_DIR = os.path.join(os.path.expanduser("~"), "Área de trabalho", "INVENT�
 BLOCKS = [
     ("01 PORTAS ABERTAS", "01   PORTAS ABERTAS"),
     ("02 HARDWARE", "02   HARDWARE"),
-    ("03 GERENCIADORES", "03   GERENCIADORES"),
+    ("03 GERENCIADORES", "03   GERENCIADORES e PROGRAMAS"),
     ("04 REDES", "04   REDES"),
     ("05 MEMORIA RAM + SWAP", "05   MEMORIA RAM + SWAP"),
     ("06 WIFI", "06   WIFI"),
@@ -3097,18 +3171,27 @@ def load_report(path):
 # ---------------------------------------------------------------------------
 
 def _style_for(value):
-    text = str(value)
-    if text.endswith(" INATIVO"):
+    text = str(value).strip().upper()
+    if text == "INATIVO" or text.endswith(" INATIVO") or " INATIVO;" in text:
         return "bad"
-    if text.endswith(" ATIVO"):
+    if text == "ATIVO" or text.endswith(" ATIVO") or text.endswith("(SOCKET ATIVO)"):
         return "ok"
+    if text.startswith(("NÃO VERIFICADO", "NÃO DETECTADO", "NÃO CONFIRMADA")) or text in ("N/A", "N/D", "DESCONHECIDO", "INDISPONIVEL", "INDISPONÍVEL"):
+        return "dim"
     return ""
+
+
+def _display_value(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "Não informado"
+    return str(value)
 
 
 def _dict_rows(section, seps=None, list_as_head=False):
     seps = seps or {}
     rows = []
     for key, value in section.items():
+        label = "Comando" if key == "command" else key
         if key in seps:
             rows.append(("sep", "", "", ""))
             if seps[key]:
@@ -3116,37 +3199,65 @@ def _dict_rows(section, seps=None, list_as_head=False):
         if isinstance(value, list):
             if list_as_head:
                 rows.append(("sep", "", "", ""))
-                rows.append(("head", key, "", ""))
+                rows.append(("head", label, "", ""))
                 if not value:
                     rows.append(("text", "Nenhum", "", ""))
                 for item in value:
                     rows.append(("text", str(item), "", ""))
             else:
                 if not value:
-                    rows.append(("kv", key, "Nenhum", ""))
+                    rows.append(("kv", label, "Nenhum", "dim"))
                 for item in value:
-                    rows.append(("kv", key, str(item), ""))
+                    rows.append(("kv", label, _display_value(item), _style_for(item)))
         else:
-            rows.append(("kv", key, str(value), _style_for(value)))
+            rows.append(("kv", label, _display_value(value), _style_for(_display_value(value))))
     return rows
 
 
 def build_rows(key, data):
     section = data.get(key)
-    if section is None:
+    if not isinstance(section, (list if key == "09 ARMAZENAMENTO" else dict)) or not section:
         return [("text", "Sem dados nesta seção.", "", "")]
     if key == "09 ARMAZENAMENTO":
         cols = ["MONTE", "USO%", "TOTAL", "USADO", "LIVRE"]
         rows = [("trow", cols, "", "head")]
         for item in section:
-            rows.append(("trow", [str(item.get(c, "")) for c in cols], "", ""))
+            if isinstance(item, dict):
+                rows.append(("trow", [_display_value(item.get(c)) for c in cols], "", ""))
         return rows
     if key == "01 PORTAS ABERTAS":
-        return _dict_rows(section)
+        rows = [("head", "PORTA / PROTOCOLO — SERVIÇO", "", "")]
+        ports = section.get("Porta", [])
+        for port in (ports if isinstance(ports, list) else [ports]) or ["Nenhum registro"]:
+            text = _display_value(port)
+            endpoint, sep, service = text.partition(" - ")
+            rows.append(("compact", endpoint, service if sep else "", ""))
+        rows += [("sep", "", "", ""), ("head", "SERVIÇOS RDP E SSH", "", "")]
+        for k in ("RDP", "RDP porta", "RDP sesman", "SSH", "SSH porta"):
+            if k in section:
+                rows.append(("compact", k, _display_value(section[k]), _style_for(section[k])))
+        rows += [("sep", "", "", ""), ("head", "RESUMO", "", "")]
+        for k in ("Firewall", "UFW", "Firewalld", "nftables", "iptables", "TCP", "UDP", "Total"):
+            if k in section:
+                rows.append(("compact", k, _display_value(section[k]), _style_for(section[k])))
+        return rows
     if key == "02 HARDWARE":
-        return _dict_rows(section, seps={"Temperatura CPU": "Temperatura", "Firmware": None})
+        return _dict_rows(section, seps={"Temperatura CPU": "TEMPERATURAS", "Firmware": "FIRMWARE / BIOS"})
     if key == "03 GERENCIADORES":
-        return _dict_rows(section, list_as_head=True)
+        rows = [("head", "GERENCIADORES", "", "")]
+        for label, value in section.items():
+            if not isinstance(value, list):
+                rows.append(("manager", label, _display_value(value), _style_for(value)))
+        rows += [("sep", "", "", ""), ("head", "PROGRAMAS", "", "")]
+        for label, value in section.items():
+            if not isinstance(value, list):
+                continue
+            rows.append(("head", "Navegadores" if label == "Browser" else label, "", ""))
+            for item in value or ["Nenhum identificado"]:
+                rows.append(("text", _display_value(item), "", ""))
+        return rows
+    if key == "04 REDES":
+        return _dict_rows(section, seps={"IP": "ENDEREÇAMENTO", "MAC": "INTERFACE"})
     if key == "05 MEMORIA RAM + SWAP":
         part_a, part_b, seen = OrderedDict(), OrderedDict(), False
         for k, v in section.items():
@@ -3168,9 +3279,12 @@ def build_rows(key, data):
         rows += _dict_rows(section, seps={"IP": "ENDERECAMENTO", "command": "COMANDOS WIFI"})
         return rows
     if key == "07 AMBIENTE & RUNTIME":
-        return _dict_rows(section, seps={"Shell (bash)": None})
+        return _dict_rows(section, seps={"Shell (bash)": "RUNTIME", "Uptime": "SESSÃO E TEMPO"})
     if key == "08 SISTEMA + KERNEL":
-        return _dict_rows(section, seps={"Boot": None})
+        section = OrderedDict(section)
+        if "Boot" in section and "Atual" in section and section["Boot"] == section["Atual"]:
+            del section["Atual"]
+        return _dict_rows(section, seps={"Boot": "INICIALIZAÇÃO", "Pacotes": "PACOTES E ATUALIZAÇÕES"})
     return _dict_rows(section)
 
 
@@ -3193,8 +3307,8 @@ CSS = b"""
 window, .app, scrolledwindow, viewport { background-color: #1e1e1e; color: #d4d4d4; }
 label { color: #d4d4d4; }
 .hero { background-image: linear-gradient(to right, #ff9900, #7c3aed, #2563eb);
-        border-radius: 14px; padding: 0 16px 12px 16px; }
-.hero-title { color: #ffffff; font-size: 32px; font-weight: 800;
+        border-radius: 14px; padding: 2px 8px 4px 8px; }
+.hero-title { color: #ffffff; font-size: 28px; font-weight: 800;
               font-family: "Ubuntu", "Noto Sans", "DejaVu Sans", sans-serif;
               text-shadow: 0 3px 6px rgba(0, 0, 0, 0.55); }
 .hero-sub { color: #fef9c3; font-size: 16px; font-weight: bold;
@@ -3203,18 +3317,18 @@ label { color: #d4d4d4; }
 .hero-info { color: #ffffff; font-size: 13px; font-weight: bold;
              font-family: "Ubuntu", "Noto Sans", "DejaVu Sans", sans-serif;
              background-color: rgba(0, 0, 0, 0.32); border-radius: 999px;
-             padding: 4px 18px; }
+             padding: 1px 8px; }
 .hero-line { background-image: linear-gradient(to right, rgba(250, 204, 21, 0), #facc15, rgba(250, 204, 21, 0));
              min-height: 3px; }
 .path-box { background-color: #1f2937; border: 2px solid #facc15; border-radius: 10px;
-            padding: 6px 16px; }
+            padding: 2px 6px; }
 .path-box label { font-size: 14px; }
 .card { background-color: #252526; border: 2px solid #eab308; border-radius: 14px; }
 .card-title { background-image: linear-gradient(to right, #b8860b, #facc15, #fef08a);
               color: #111111; font-weight: bold; font-size: 14px;
-              border-radius: 11px 11px 0 0; padding: 7px 10px; }
+              border-radius: 11px 11px 0 0; padding: 3px 6px; }
 label.key { color: #facc15; font-weight: bold; }
-label.head { color: #facc15; font-weight: bold; margin-top: 3px; }
+label.head { color: #facc15; font-weight: bold; margin-top: 5px; margin-bottom: 2px; }
 label.val { color: #ffffff; }
 label.ok { color: #22c55e; font-weight: bold; }
 label.bad { color: #ef4444; font-weight: bold; }
@@ -3223,19 +3337,19 @@ label.dim { color: #7c7c7c; font-style: italic; }
 .sep { background-color: #b8860b; min-height: 2px; }
 button.btn-gerar { background-image: linear-gradient(to bottom, #fde047, #eab308);
                    color: #111111; font-weight: bold; font-size: 15px; border: none;
-                   border-radius: 10px; padding: 8px 26px; text-shadow: none; }
+                   border-radius: 10px; padding: 4px 12px; text-shadow: none; }
 button.btn-gerar label { color: #111111; }
 button.btn-gerar:disabled { opacity: 0.5; }
 button.btn-menu { background-image: linear-gradient(to bottom, #3b82f6, #2563eb);
                   color: #ffffff; font-weight: bold; border: none; border-radius: 10px;
-                  padding: 7px 14px; text-shadow: none; }
+                  padding: 3px 8px; text-shadow: none; }
 button.btn-menu label { color: #ffffff; }
 button.btn-menu:disabled { background-image: none; background-color: #374151; opacity: 0.55; }
 button.btn-sair { background-image: linear-gradient(to bottom, #ef4444, #b91c1c);
                   color: #ffffff; font-weight: bold; border: none; border-radius: 10px;
-                  padding: 7px 14px; text-shadow: none; }
+                  padding: 3px 8px; text-shadow: none; }
 button.btn-sair label { color: #ffffff; }
-.footer { background-color: #111827; border-radius: 12px; padding: 10px 14px; }
+.footer { background-color: #111827; border-radius: 12px; padding: 4px 8px; }
 .footer-title { color: #facc15; font-weight: bold; font-size: 14px; }
 progressbar trough { min-height: 16px; background-color: #111827; border-radius: 999px; }
 progressbar progress { min-height: 16px; border-radius: 999px;
@@ -3252,7 +3366,7 @@ label { color: #e6edf3; font-family: "DejaVu Sans Mono", monospace; }
 .card-title { background-image: none; background-color: #ffd700; color: #111111; }
 label.val { color: #e6edf3; } label.key { color: #58a6ff; }
 label.dim { color: #a0aab5; } label.warn { color: #ffd700; }
-.inventory-row { padding: 4px; } .alternate { background-color: #1c2430; }
+.inventory-row { padding: 2px 4px; border-radius: 3px; } .alternate { background-color: #1c2430; }
 scrollbar.vertical slider { min-width: 14px; min-height: 32px; background-color: #718096; }
 scrollbar.vertical trough { background-color: #161b22; }
 .metric progressbar progress { background-image: none; background-color: #3fb950; }
@@ -3344,11 +3458,14 @@ class Card(Gtk.Box):
         self.key = key
         self.get_style_context().add_class("card")
         head = Gtk.Label(label=title)
+        self.title_label = head
         head.get_style_context().add_class("card-title")
         head.set_xalign(0.5)
+        head.set_line_wrap(True)
+        head.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.pack_start(head, False, False, 0)
         self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        self.body.set_border_width(10)
+        self.body.set_border_width(6)
         self.pack_start(self.body, True, True, 0)
         self.set_empty()
 
@@ -3358,7 +3475,7 @@ class Card(Gtk.Box):
 
     def set_empty(self):
         self._clear()
-        self.body.pack_start(_label("Aguardando geração do relatório...", ["dim"]),
+        self.body.pack_start(_label("Aguardando geração do relatório...", ["dim"], wrap=True),
                              False, False, 0)
         self.body.show_all()
 
@@ -3368,24 +3485,22 @@ class Card(Gtk.Box):
             self.fill_storage(rows)
             self.body.show_all()
             return
+        field_keys = Gtk.SizeGroup.new(Gtk.SizeGroupMode.HORIZONTAL)
         for index, (kind, a, b, style) in enumerate(rows):
             if kind == "sep":
                 sep = Gtk.Box()
                 sep.set_size_request(-1, 2)
                 sep.get_style_context().add_class("sep")
-                self.body.pack_start(sep, False, False, 4)
+                self.body.pack_start(sep, False, False, 3)
             elif kind == "head":
-                self.body.pack_start(_label(a, ["head"]), False, False, 0)
+                heading = _label(a, ["head"], wrap=True)
+                heading.set_width_chars(1)
+                self.body.pack_start(heading, False, False, 0)
             elif kind == "text":
                 self.body.pack_start(_label(a, ["val"], wrap=True, selectable=True),
                                      False, False, 0)
-            elif kind == "kv":
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                row.pack_start(_label(a + ":", ["key"]), False, False, 0)
-                classes = ["val"] + ([style] if style else [])
-                row.pack_start(_label(b, classes, wrap=True, selectable=True), True, True, 0)
-                self.decorate(row, index)
-                self.body.pack_start(row, False, False, 0)
+            elif kind in ("manager", "compact", "kv"):
+                self.add_field(a, b, style, kind, index, field_keys)
             elif kind == "trow":
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
                 for idx, cell in enumerate(a):
@@ -3405,14 +3520,66 @@ class Card(Gtk.Box):
                     self.metric(a[0], a[1])
         self.body.show_all()
 
+    def add_field(self, key, value, style, kind, index, field_keys):
+        full_key = " ".join(str(key).split())
+        full_value = " ".join(str(value).split())
+        aliases = {
+            "Interface Principal": "Interface princ.",
+            "Ambiente grafico": "Ambiente gráfico",
+            "Gerenciador de login": "Ger. de login",
+            "Temperatura CPU": "Temp. CPU",
+            "Temperatura GPU": "Temp. GPU",
+            "Temperatura Disco": "Temp. disco",
+            "Temperatura Placa": "Temp. placa",
+            "Frequencia max": "Freq. máxima",
+            "RAM Disponivel": "RAM disponível",
+            "Seguranca kernel": "Seg. kernel",
+            "Revisao Firmware": "Rev. firmware",
+            "Versao Firmware": "Versão firmware",
+            "Saude Bateria": "Saúde bateria",
+            "Ultimo Boot": "Último boot",
+            "Total RAM+Swap": "Total RAM+Swap",
+        }
+        caption = aliases.get(full_key, full_key)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        label = _label(caption, ["key"])
+        label.set_line_wrap(False)
+        label.set_single_line_mode(True)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_width_chars(13)
+        label.set_max_width_chars(16)
+        label.set_tooltip_text(full_key)
+        label.set_valign(Gtk.Align.START)
+        field_keys.add_widget(label)
+        classes = ["val"] + ([style] if style else [])
+        val = _label(full_value, classes, selectable=True)
+        val.set_width_chars(1)
+        val.set_max_width_chars(48)
+        val.set_hexpand(True)
+        val.set_halign(Gtk.Align.FILL)
+        val.set_valign(Gtk.Align.START)
+        val.set_tooltip_text(str(value))
+        if kind == "compact":
+            val.set_single_line_mode(True)
+            val.set_line_wrap(False)
+            val.set_ellipsize(Pango.EllipsizeMode.END)
+        else:
+            val.set_single_line_mode(False)
+            val.set_line_wrap(True)
+            val.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        row.pack_start(label, False, False, 0)
+        row.pack_start(val, True, True, 0)
+        self.decorate(row, index)
+        self.body.pack_start(row, False, False, 0)
+
     def fill_storage(self, rows):
         entries = [a for kind, a, b, style in rows
                    if kind == "trow" and style != "head" and len(a) == 5]
         if not entries:
             self.body.pack_start(_label("Sem pontos de montagem.", ["dim"]), False, False, 0)
             return
-        grid = Gtk.Grid(column_spacing=3, row_spacing=4)
-        grid.set_column_homogeneous(True)
+        grid = Gtk.Grid(column_spacing=6, row_spacing=4)
+        grid.set_column_homogeneous(False)
         grid.set_hexpand(True)
 
         def cell(text, col, row, classes):
@@ -3421,9 +3588,9 @@ class Card(Gtk.Box):
             label.set_single_line_mode(True)
             label.set_line_wrap(False)
             label.set_ellipsize(Pango.EllipsizeMode.END)
-            label.set_width_chars(1)
-            label.set_max_width_chars(1)
-            label.set_hexpand(True)
+            label.set_width_chars(6 if col == 0 else 5)
+            label.set_max_width_chars(18 if col == 0 else 8)
+            label.set_hexpand(col == 0)
             label.set_halign(Gtk.Align.FILL)
             label.set_xalign(0.0 if col == 0 else 1.0)
             label.set_tooltip_text(text)
@@ -3466,7 +3633,7 @@ class Card(Gtk.Box):
         bar.set_show_text(True)
         bar.set_text("%s: %.1f%% | %s" % (name, pct, state))
         box.pack_start(bar, False, False, 0)
-        self.body.pack_start(box, False, False, 3)
+        self.body.pack_start(box, False, False, 1)
         box.show_all()
 
 
@@ -3514,8 +3681,11 @@ class MainWindow(Gtk.Window):
 
     def __init__(self):
         Gtk.Window.__init__(self, title="INVENTORYTAKER - Desktop")
-        self.set_default_size(1280, 860)
+        self.set_resizable(True)
         self.set_position(Gtk.WindowPosition.CENTER)
+        # O gerenciador de janelas ajusta à área útil do monitor atual,
+        # inclusive em sessões RDP e quando a resolução é alterada.
+        self.maximize()
         try:
             self.set_icon_from_file(ICON)
         except Exception:
@@ -3524,37 +3694,55 @@ class MainWindow(Gtk.Window):
         self.runner = None
         self.files = {}
         self.cards = {}
+        self.panel_order = ["02 HARDWARE", "03 GERENCIADORES", "01 PORTAS ABERTAS",
+                            "05 MEMORIA RAM + SWAP", "07 AMBIENTE & RUNTIME", "08 SISTEMA + KERNEL",
+                            "06 WIFI", "04 REDES", "09 ARMAZENAMENTO"]
+        self.panel_titles = {key: title.split("   ", 1)[1] for key, title in BLOCKS}
         self.menu_buttons = {}
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         root.get_style_context().add_class("app")
         root.set_border_width(0)
         root.set_margin_start(0)
         root.set_margin_end(0)
-        root.set_margin_bottom(10)
-        self.add(root)
+        root.set_margin_bottom(2)
+        # Em telas excepcionalmente pequenas, nada fica inacessível.
+        outer = Gtk.ScrolledWindow()
+        outer.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        outer.add(root)
+        self.add(outer)
         self.root_box = root
 
         # Cabeçalho
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         hero.get_style_context().add_class("hero")
         title = Gtk.Label()
         self.banner_title = title
-        title.set_markup(banner_markup("INVENTORYTAKER - Desktop"))
+        title.set_markup(banner_markup("INVENTORYTAKER Desktop"))
         title.set_line_wrap(False)
         title.set_single_line_mode(True)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_width_chars(1)
+        title.set_hexpand(True)
+        self._title_scale = None
+        hero.connect("size-allocate", self.on_header_resize)
         title.set_justify(Gtk.Justification.CENTER)
-        title.set_halign(Gtk.Align.CENTER)
+        title.set_halign(Gtk.Align.FILL)
         title.get_style_context().add_class("hero-title")
         line = Gtk.Box()
         line.set_size_request(-1, 3)
-        line.set_margin_start(120)
-        line.set_margin_end(120)
+        line.set_margin_start(12)
+        line.set_margin_end(12)
         line.get_style_context().add_class("hero-line")
         sub = Gtk.Label()
         sub.set_markup('<span letter_spacing="3000">INVENTÁRIO COMPLETO DO SISTEMA</span>')
+        sub.set_line_wrap(True)
+        sub.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        sub.set_justify(Gtk.Justification.CENTER)
         sub.get_style_context().add_class("hero-sub")
         self.info = Gtk.Label(label="Clique em GERAR RELATÓRIO para coletar as informações.")
+        self.info.set_line_wrap(True)
+        self.info.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.info.set_halign(Gtk.Align.CENTER)
         self.info.get_style_context().add_class("hero-info")
         ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -3584,20 +3772,27 @@ class MainWindow(Gtk.Window):
         tools.pack_start(self.search, True, True, 0)
         tools.pack_start(self.theme, False, False, 0)
         hero.pack_start(title, False, False, 0)
-        hero.pack_start(line, False, False, 2)
+        hero.pack_start(line, False, False, 0)
         hero.pack_start(sub, False, False, 0)
         hero.pack_start(self.info, False, False, 0)
-        hero.pack_start(ctrl, False, False, 6)
-        hero.pack_start(tools, False, False, 0)
+        controls = Gtk.Grid(column_spacing=6, row_spacing=2)
+        ctrl.set_hexpand(True)
+        tools.set_hexpand(True)
+        controls.attach(ctrl, 0, 0, 1, 1)
+        controls.attach(tools, 1, 0, 1, 1)
+        self.header_controls = controls
+        self.header_tools = tools
+        self._controls_inline = True
+        hero.pack_start(controls, False, False, 0)
         root.pack_start(hero, False, False, 0)
 
         # Blocos 01-09 em 3 colunas
         grid = Gtk.Grid()
-        grid.set_column_spacing(10)
-        grid.set_row_spacing(10)
+        grid.set_column_spacing(6)
+        grid.set_row_spacing(6)
         grid.set_column_homogeneous(True)
-        for idx, (key, title_txt) in enumerate(BLOCKS):
-            card = Card(key, title_txt)
+        for idx, key in enumerate(self.panel_order):
+            card = Card(key, "%02d   %s" % (idx + 1, self.panel_titles[key]))
             card.set_hexpand(True)
             card.set_vexpand(True)
             self.cards[key] = card
@@ -3605,33 +3800,35 @@ class MainWindow(Gtk.Window):
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.add(grid)
-        content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        nav = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        for key, caption in BLOCKS:
-            btn = Gtk.Button(label=caption[:2])
-            btn.set_tooltip_text(caption)
-            btn.connect("clicked", self.jump_card, key)
-            nav.pack_start(btn, False, False, 0)
-        content.pack_start(nav, False, False, 0)
-        content.pack_start(scroll, True, True, 0)
-        root.pack_start(content, True, True, 0)
+        # A grade ocupa toda a largura; sem atalhos numéricos laterais.
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
+        root.pack_start(scroll, True, True, 0)
         self.grid = grid
         self.inventory_scroll = scroll
+        self._grid_columns = 3
+        scroll.connect("size-allocate", self.on_inventory_resize)
 
         # Rodapé
-        foot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        foot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         foot.get_style_context().add_class("footer")
         foot_title = Gtk.Label(label="RELATÓRIOS DO INVENTÁRIO")
         foot_title.get_style_context().add_class("footer-title")
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row.set_halign(Gtk.Align.CENTER)
+        row = Gtk.FlowBox()
+        row.set_selection_mode(Gtk.SelectionMode.NONE)
+        row.set_homogeneous(False)
+        row.set_column_spacing(3)
+        row.set_row_spacing(2)
+        row.set_min_children_per_line(1)
+        row.set_max_children_per_line(len(MENU))
+        row.set_halign(Gtk.Align.FILL)
         for key, text in MENU:
             btn = Gtk.Button(label=text)
             btn.get_style_context().add_class("btn-sair" if key == "exit" else "btn-menu")
             btn.set_sensitive(key == "exit")
             btn.connect("clicked", self.on_menu, key)
             self.menu_buttons[key] = btn
-            row.pack_start(btn, False, False, 0)
+            row.add(btn)
         self.path_label = Gtk.Label()
         self.path_label.set_markup(
             '<b>Pasta dos relatórios: %s</b>' % GLib.markup_escape_text(REPORT_DIR, -1))
@@ -3642,20 +3839,54 @@ class MainWindow(Gtk.Window):
         path_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         path_box.set_halign(Gtk.Align.CENTER)
         path_box.get_style_context().add_class("path-box")
-        path_box.pack_start(self.path_label, False, False, 0)
+        path_box.pack_start(self.path_label, True, True, 0)
         self.status = Gtk.Label(label="")
+        self.status.set_line_wrap(True)
+        self.status.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         foot.pack_start(foot_title, False, False, 0)
         foot.pack_start(row, False, False, 0)
-        foot.pack_start(path_box, False, False, 0)
-        foot.pack_start(self.status, False, False, 0)
+        meta = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        path_box.set_halign(Gtk.Align.FILL)
         self.clock = Gtk.Label()
-        foot.pack_start(self.clock, False, False, 0)
+        meta.pack_start(self.clock, True, True, 0)
+        foot.pack_start(meta, False, False, 0)
         self.update_clock()
         self.clock_source = GLib.timeout_add_seconds(1, self.update_clock)
         root.pack_start(foot, False, False, 0)
 
         self.connect("destroy", self.on_destroy)
         self.connect("key-press-event", self.on_scroll_key)
+
+    def on_header_resize(self, _hero, allocation):
+        # Mantém o nome completo em uma linha, com escala proporcional.
+        scale = min(1.0, max(0.35, (allocation.width - 24) / 600.0))
+        if self._title_scale != scale:
+            self._title_scale = scale
+            attrs = Pango.AttrList()
+            attrs.insert(Pango.attr_scale_new(scale))
+            self.banner_title.set_attributes(attrs)
+        if hasattr(self, "header_controls"):
+            inline = allocation.width >= 850
+            if inline != self._controls_inline:
+                self._controls_inline = inline
+                self.header_controls.child_set_property(self.header_tools, "left-attach", 1 if inline else 0)
+                self.header_controls.child_set_property(self.header_tools, "top-attach", 0 if inline else 1)
+
+    def on_inventory_resize(self, _scroll, allocation):
+        # Ajusta a grade ao espaço disponível sem recriar cartões.
+        columns = 3 if allocation.width >= 850 else (2 if allocation.width >= 600 else 1)
+        if columns == self._grid_columns:
+            return
+        self._grid_columns = columns
+        self.position_panels()
+
+    def position_panels(self):
+        columns = self._grid_columns
+        for idx, key in enumerate(self.panel_order):
+            card = self.cards[key]
+            card.title_label.set_text("%02d   %s" % (idx + 1, self.panel_titles[key]))
+            self.grid.child_set_property(card, "left-attach", idx % columns)
+            self.grid.child_set_property(card, "top-attach", idx // columns)
 
     def update_clock(self):
         self.clock.set_text(time.strftime("%d/%m/%Y | %H:%M:%S"))
@@ -3667,9 +3898,9 @@ class MainWindow(Gtk.Window):
             ctx.remove_class(name)
         active = combo.get_active()
         if active == 1:
-            self.banner_title.set_markup('<span letter_spacing="2000">INVENTORYTAKER - Desktop</span>')
+            self.banner_title.set_markup('<span letter_spacing="2000">INVENTORYTAKER Desktop</span>')
         else:
-            self.banner_title.set_markup(banner_markup("INVENTORYTAKER - Desktop"))
+            self.banner_title.set_markup(banner_markup("INVENTORYTAKER Desktop"))
         if active in (1, 2):
             ctx.add_class("light" if active == 1 else "mono")
 
@@ -3838,9 +4069,12 @@ class MainWindow(Gtk.Window):
             self.message(Gtk.MessageType.ERROR, "Não foi possível ler o JSON do relatório",
                          "%s\n%s" % (files.get("json", ""), exc))
             return False
+        row_counts = {}
         for key, _title in BLOCKS:
             try:
-                self.cards[key].fill(build_rows(key, data))
+                rows = build_rows(key, data)
+                row_counts[key] = sum(1 for row in rows if row[0] != "sep")
+                self.cards[key].fill(rows)
             except Exception as exc:
                 self.cards[key].fill([("text", "Erro ao montar bloco: %s" % exc, "", "")])
         memory = data.get("05 MEMORIA RAM + SWAP", {})
@@ -3854,6 +4088,9 @@ class MainWindow(Gtk.Window):
                     self.cards["05 MEMORIA RAM + SWAP"].metric(name, 100 * used / total)
             except (KeyError, ValueError, IndexError, TypeError):
                 pass
+        self.panel_order = sorted((key for key, _ in BLOCKS),
+                                  key=lambda key: -row_counts.get(key, 0))
+        self.position_panels()
         self.filter_cards(self.search)
         head = data.get("CABECALHO", {})
         self.info.set_text("Host: %s  |  Atualizado em: %s" % (
