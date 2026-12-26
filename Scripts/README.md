@@ -1,4 +1,18 @@
-# PROGRAMAS para automação, gerenciamento e administração de ambientes Linux.
+# ÍNDICE dos programas LINUX.
+
+**PROGRAMA: gitmenu.sh**
+
+Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/gitmenu.sh
+
+DESCRIÇÃO: programa **DESKTOP** para Linux, com objetivo de simplificar as transações do GIT para o GITHUB.
+
+DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/GIT-MENU-Desktop-Manual.pdf
+
+**PROGRAMA: codexsysadm.sh**
+
+Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/codexsysadm.sh
+
+DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/CODEX-SYSADM-documentacao.pdf
 
 **PROGRAMA: gitmenucli.sh**
 
