@@ -5465,4 +5465,3 @@ else
   ui_field 'Aplicativo' 'Sessão gráfica X11 indisponível; use o atalho.'
 fi
 ui_close
-
