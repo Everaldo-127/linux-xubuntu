@@ -12,6 +12,8 @@ DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3
 
 Script: https://github.com/Everaldo-127/linux-xubuntu/blob/main/Scripts/codexsysadm.sh
 
+DESCRIÇÃO: programa instalador do CODEX com 17 Plugins e 29 Skills para melhor uso do CODEX pelos SYSADM.
+
 DOC - https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/CODEX-SYSADM-documentacao.pdf
 
 **PROGRAMA: gitmenucli.sh**
