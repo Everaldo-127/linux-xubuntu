@@ -620,6 +620,8 @@ api() {
   local output="${4:-$SESSION_DIR/response.json}"
   local status curl_rc
   API_LAST_STATUS=000
+  API_LAST_METHOD="$method"
+  API_LAST_ENDPOINT="$endpoint"
 
   case "$output" in
     "$SESSION_DIR"/*) ;;
@@ -686,7 +688,10 @@ api() {
       ;;
     422)
       printf '\nDados inválidos (HTTP 422). O GitHub rejeitou a operação.\n'
-      [ -s "$output" ] && jq -r '.message // empty, (.errors[]?.message // empty)' "$output" 2>/dev/null
+      printf 'Etapa: %s %s\n' "$method" "$endpoint"
+      if [ -s "$output" ]; then
+        jq -r '.message // empty, (.errors[]? | if type == "object" then to_entries | map("\(.key)=\(.value|tostring)") | join(", ") else tostring end), (.documentation_url // empty)' "$output" 2>/dev/null
+      fi
       return 1
       ;;
     429)
@@ -899,7 +904,7 @@ nav_choices() {
   fi
 }
 remote_tree_browse() {
-  local _nav_target="$1" _nav_type="$2" _nav_mode="$3" _nav_current="${4:-}" _nav_limit="${5:-}" _nav_tree="${6:-$SESSION_DIR/pick-tree.json}" _nav_path _nav_kind _nav_answer _nav_i _nav_role
+  local _nav_target="$1" _nav_type="$2" _nav_mode="$3" _nav_current="${4:-}" _nav_limit="${5:-}" _nav_tree="${6:-$SESSION_DIR/pick-tree.json}" _nav_path _nav_kind _nav_answer _nav_i _nav_role _nav_prompt
   local -a _nav_actions=() _nav_paths=() _nav_labels=()
   while :; do
     nav_begin
@@ -928,7 +933,17 @@ remote_tree_browse() {
     done
     nav_choices "${#_nav_actions[@]}"
     if [[ "$_nav_type" == blob ]]; then _nav_role="ARQUIVO"; else _nav_role="${NAV_ROLE:-PASTA}"; fi
-    ask _nav_answer "${_nav_role} — escolha o número (pasta atual: ${_nav_current:-/}) | [0] Voltar ao menu:"
+    if [[ "$_nav_type" == tree && "$_nav_mode" != nonroot ]]; then
+      _nav_prompt="${_nav_role} — escolha o número (pasta atual: ${_nav_current:-/}) | ENTER selecionar esta pasta | [0] Voltar ao menu:"
+    else
+      _nav_prompt="${_nav_role} — escolha o número (pasta atual: ${_nav_current:-/}) | [0] Voltar ao menu:"
+    fi
+    ask _nav_answer "$_nav_prompt"
+    if [[ -z "$_nav_answer" && "$_nav_type" == tree && "$_nav_mode" != nonroot ]]; then
+      builtin printf -v "$_nav_target" '%s' "$_nav_current"
+      printf 'Selecionado: %s\n' "${_nav_current:-/}"
+      return 0
+    fi
     [[ -z "$_nav_answer" || "$_nav_answer" == 0 ]] && return 130
     if ! [[ "$_nav_answer" =~ ^[1-9][0-9]{0,8}$ ]] || (( 10#$_nav_answer > ${#_nav_actions[@]} )); then
       printf 'Opção inválida.\n'; continue
@@ -1276,41 +1291,28 @@ delete_remote_folder() {
 }
 delete_folder_main() { delete_remote_folder main; }
 create_secondary_branch() {
-  local branch_name repo_encoded payload tree_sha commit_sha answer status
+  local branch_name repo_encoded branch_encoded payload commit_sha status
   ensure_login || return 1
   select_repository || return $?
-  printf '\n=== CRIAR BRANCH SECUNDÁRIA VAZIA ===\n'
-  ask branch_name "Repositório $SELECTED_REPO — nome da nova branch vazia (0 = voltar):"
+  printf '\n=== CRIAR BRANCH SECUNDÁRIA ===\n'
+  ask branch_name "Repositório $SELECTED_REPO — nome da nova branch (0 = voltar):"
   [[ "$branch_name" != 0 && -n "$branch_name" ]] || return 130
   [[ -n "$branch_name" && "$branch_name" != "$DEFAULT_BRANCH" ]] || { printf 'Nome inválido ou igual à principal.\n'; return 1; }
   git check-ref-format "refs/heads/$branch_name" >/dev/null 2>&1 || { printf 'Nome de branch inválido.\n'; return 1; }
   repo_encoded=$(urlencode "$SELECTED_REPO") || return 1
+  branch_encoded=$(urlencode "$branch_name") || return 1
   api GET "/repos/$GITHUB_USER/$repo_encoded/branches?per_page=1" "" "$SESSION_DIR/new-branch-existing-list.json" || return 1
-  jq -e 'type=="array" and length>0' "$SESSION_DIR/new-branch-existing-list.json" >/dev/null || { printf 'Erro: repositório vazio. Inicialize a MAIN pelo menu 24 antes de criar uma branch.\n'; return 1; }
-  status=$(github_curl -sS -o "$SESSION_DIR/new-branch-existing.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$repo_encoded/branches/$(urlencode "$branch_name")") || return 1
-  case "$status" in 404) :;; 200) printf 'Erro: branch já existe.\n'; return 1;; *) printf 'Erro ao verificar branch (HTTP %s).\n' "$status"; return 1;; esac
-  printf 'Repositório: %s\nNova branch: %s\nConteúdo: vazio, sem histórico da principal.\n' "$SELECTED_REPO" "$branch_name"
+  jq -e 'type=="array" and length>0' "$SESSION_DIR/new-branch-existing-list.json" >/dev/null || { printf 'Erro: repositório vazio. Inicialize a MAIN pela opção 3 da guia CRIAR antes de criar uma branch.\n'; return 1; }
+  status=$(github_curl -sS -o "$SESSION_DIR/new-branch-existing.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$repo_encoded/branches/$branch_encoded") || return 1
+  case "$status" in 404) :;; 200) printf 'Erro: branch já existe.\n'; return 1;; *) printf 'Erro ao verificar branch (HTTP %s).\n' "$status"; jq -r '.message // empty' "$SESSION_DIR/new-branch-existing.json" 2>/dev/null; return 1;; esac
+  api GET "/repos/$GITHUB_USER/$repo_encoded/branches/$(urlencode "$DEFAULT_BRANCH")" "" "$SESSION_DIR/new-branch-base.json" || return 1
+  commit_sha=$(jq -er '.commit.sha | select(type=="string" and test("^[0-9a-f]{40}$"))' "$SESSION_DIR/new-branch-base.json") || { printf 'Erro: não foi possível obter o commit atual da branch principal.\n'; return 1; }
+  printf 'Repositório: %s\nBranch principal: %s\nNova branch: %s\nPonto de partida: commit atual da branch principal.\n' "$SELECTED_REPO" "$DEFAULT_BRANCH" "$branch_name"
   confirm_creation || return $?
-  status=$(github_curl -sS -o "$SESSION_DIR/new-empty-tree.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$repo_encoded/git/trees/4b825dc642cb6eb9a060e54bf8d69288fbee4904") || return 1
-  if [[ "$status" != 200 ]] && ! api POST "/repos/$GITHUB_USER/$repo_encoded/git/trees" '{"tree":[]}' "$SESSION_DIR/new-empty-tree.json"; then
-    local base_sha base_tree
-    api GET "/repos/$GITHUB_USER/$repo_encoded/git/ref/heads/$(urlencode "$DEFAULT_BRANCH")" "" "$SESSION_DIR/new-base-ref.json" || return 1
-    base_sha=$(jq -er '.object.sha | select(type=="string" and test("^[0-9a-f]{40}$"))' "$SESSION_DIR/new-base-ref.json") || return 1
-    api GET "/repos/$GITHUB_USER/$repo_encoded/git/commits/$base_sha" "" "$SESSION_DIR/new-base-commit.json" || return 1
-    base_tree=$(jq -er '.tree.sha | select(type=="string" and test("^[0-9a-f]{40}$"))' "$SESSION_DIR/new-base-commit.json") || return 1
-    api GET "/repos/$GITHUB_USER/$repo_encoded/git/trees/$base_tree" "" "$SESSION_DIR/new-base-tree.json" || return 1
-    payload=$(jq -ce --arg base "$base_tree" 'select(.truncated!=true and (.tree|type=="array")) | {base_tree:$base,tree:[.tree[]|{path,mode,type,sha:null}]}' "$SESSION_DIR/new-base-tree.json") || return 1
-    api POST "/repos/$GITHUB_USER/$repo_encoded/git/trees" "$payload" "$SESSION_DIR/new-empty-tree.json" || { printf 'Erro: árvore vazia não criada; nenhuma branch publicada.\n'; return 1; }
-  fi
-  tree_sha=$(jq -er 'select(.tree==[]) | .sha | select(type=="string" and test("^[0-9a-f]{40}$"))' "$SESSION_DIR/new-empty-tree.json") || { printf "Erro: API não confirmou árvore vazia.\n"; return 1; }
-  [[ "$tree_sha" == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" ]] || { printf 'Erro: árvore retornada não corresponde à árvore Git vazia.\n'; return 1; }
-  payload=$(jq -n --arg tree "$tree_sha" '{message:"Inicializar branch vazia via GIT-MENU Desktop",tree:$tree,parents:[]}') || return 1
-  api POST "/repos/$GITHUB_USER/$repo_encoded/git/commits" "$payload" "$SESSION_DIR/new-empty-commit.json" || return 1
-  commit_sha=$(jq -er --arg tree "$tree_sha" 'select(.tree.sha==$tree and .parents==[]) | .sha | select(type=="string" and test("^[0-9a-f]{40}$"))' "$SESSION_DIR/new-empty-commit.json") || { printf "Erro: API não confirmou commit independente.\n"; return 1; }
   payload=$(jq -n --arg ref "refs/heads/$branch_name" --arg sha "$commit_sha" '{ref:$ref,sha:$sha}') || return 1
   api POST "/repos/$GITHUB_USER/$repo_encoded/git/refs" "$payload" "$SESSION_DIR/new-branch.json" || return 1
   jq -e --arg ref "refs/heads/$branch_name" --arg sha "$commit_sha" '.ref==$ref and .object.sha==$sha' "$SESSION_DIR/new-branch.json" >/dev/null || { printf 'Erro: confirmação da nova branch indisponível.\n'; return 1; }
-  printf 'BRANCH secundária criada: %s\nOK: branch vazia criada sem alterar a principal.\n' "$branch_name"
+  printf 'BRANCH secundária criada: %s\nOK: branch criada a partir da principal; a branch principal não foi alterada.\n' "$branch_name"
 }
 
 delete_secondary_branch() {
@@ -1610,12 +1612,12 @@ rename_folder_secondary_branch() {
 }
 
 compare_local_remote_file() {
-  local file local_path local_date page count repo default_branch branch path
-  local match_count selected_repo selected_branch selected_path encoded_repo encoded_path
-  local remote_date remote_sha http_code temp_remote local_dir diff_status branch_page branch_count incomplete=0
+  local file local_path local_date repo branch path encoded_repo encoded_path
+  local remote_date http_code temp_remote local_dir diff_status
   ensure_login || return 1
   local_dir="$(get_local_base_dir)" || return 1
   printf '\n=== COMPARAR ARQUIVO LOCAL COM REMOTO NO GITHUB ===\n'
+  printf '\n=== ARQUIVO LOCAL ===\n'
   printf 'Diretório local configurado: %s\n' "$local_dir"
   select_local_name "$local_dir" file local_dir || return $?
   case "$file" in
@@ -1634,58 +1636,19 @@ compare_local_remote_file() {
     return 1
   fi
   local_date=$(stat -c '%y' "$local_path" 2>/dev/null || stat -f '%Sm' "$local_path" 2>/dev/null || printf 'indisponível')
-  : > "$SESSION_DIR/compare-matches.tsv"
-  page=1
-  while :; do
-    if ! api GET "/user/repos?affiliation=owner&per_page=100&page=$page&sort=full_name" "" "$SESSION_DIR/compare-repos.json"; then
-      return 1
-    fi
-    count=$(jq 'length' "$SESSION_DIR/compare-repos.json" 2>/dev/null)
-    case "$count" in ''|*[!0-9]*) printf 'Resposta inválida da API ao listar repositórios.\n'; return 1 ;; esac
-    [ "$count" -gt 0 ] || break
-    while IFS="$(printf '\t')" read -r repo default_branch; do
-      [ -n "$repo" ] || continue
-      branch_page=1
-      while :; do
-        if ! api GET "/repos/$GITHUB_USER/$(urlencode "$repo")/branches?per_page=100&page=$branch_page" "" "$SESSION_DIR/compare-branches.json"; then
-          incomplete=1; break
-        fi
-        branch_count=$(jq -er 'if type=="array" then length else error("Lista inválida") end' "$SESSION_DIR/compare-branches.json") || { incomplete=1; break; }
-        while IFS= read -r branch; do
-          [ -n "$branch" ] || continue
-          if ! api GET "/repos/$GITHUB_USER/$(urlencode "$repo")/git/trees/$(urlencode "$branch")?recursive=1" "" "$SESSION_DIR/compare-tree.json"; then
-            incomplete=1; continue
-          fi
-          if ! jq -e '.tree|type=="array"' "$SESSION_DIR/compare-tree.json" >/dev/null; then incomplete=1; continue; fi
-          if [[ "$(jq -r '.truncated // false' "$SESSION_DIR/compare-tree.json")" == true ]]; then incomplete=1; fi
-          jq -r --arg file "$file" --arg repo "$repo" --arg branch "$branch" '
-            .tree[]? | select(.type == "blob" and .mode != "120000") | select((.path | split("/") | last) == $file) | select(.path|explode|all(.>=32 and .!=127 and .!=92)) | [$repo,$branch,.path] | @tsv
-          ' "$SESSION_DIR/compare-tree.json" >> "$SESSION_DIR/compare-matches.tsv" || incomplete=1
-        done < <(jq -r '.[].name | strings | select(explode|all(.>=32 and .!=127))' "$SESSION_DIR/compare-branches.json")
-        (( branch_count < 100 )) && break
-        branch_page=$((branch_page+1))
-      done
-    done < <(jq -r '.[] | [.name,.default_branch] | @tsv' "$SESSION_DIR/compare-repos.json")
-    [ "$count" -lt 100 ] && break
-    page=$((page + 1))
-  done
-  if (( incomplete )); then printf "AVISO: busca parcial; algumas branches não puderam ser consultadas integralmente.\n"; fi
-  match_count=$(wc -l < "$SESSION_DIR/compare-matches.tsv" | tr -d ' ')
-  if [ "$match_count" -eq 0 ]; then
-    printf '\nNenhuma correspondência encontrada nas branches consultadas: %s\n' "$file"
-    return 1
-  fi
-  local selected_match match_line
-  local -a matches=()
-  while IFS= read -r match_line; do [[ -n "$match_line" ]] && matches+=("$match_line"); done < "$SESSION_DIR/compare-matches.tsv"
-  remote_number_pick selected_match "CORRESPONDÊNCIAS REMOTAS PARA COMPARAÇÃO" "${matches[@]}" || return $?
-  IFS="$(builtin printf '\t')" read -r selected_repo selected_branch selected_path <<< "$selected_match"
-  encoded_repo=$(urlencode "$selected_repo") || return 1
-  encoded_path=$(urlencode_path "$selected_path") || return 1
+  printf '\n=== ARQUIVO REMOTO NO GITHUB ===\n'
+  select_repository || return $?
+  repo="$SELECTED_REPO"
+  remote_pick_branch branch "$repo" "$DEFAULT_BRANCH" all || return $?
+  [[ -n "$branch" ]] || { printf 'Selecione uma branch remota.\n'; return 1; }
+  remote_pick_tree path "$repo" "$branch" blob existing || return $?
+  [[ -n "$path" ]] || { printf 'Selecione um arquivo remoto.\n'; return 1; }
+  encoded_repo=$(urlencode "$repo") || return 1
+  encoded_path=$(urlencode_path "$path") || return 1
   http_code=$(github_curl -sS -o "$SESSION_DIR/compare-content.json" -w '%{http_code}' \
     -H 'Accept: application/vnd.github+json' \
     -H "X-GitHub-Api-Version: $API_VERSION" \
-    "$API_URL/repos/$GITHUB_USER/$encoded_repo/contents/$encoded_path?ref=$(urlencode "$selected_branch")") || return 1
+    "$API_URL/repos/$GITHUB_USER/$encoded_repo/contents/$encoded_path?ref=$(urlencode "$branch")") || return 1
   if [ "$http_code" != 200 ]; then
     printf 'Erro ao baixar arquivo remoto (HTTP %s).\n' "$http_code"
     jq -r '.message // empty' "$SESSION_DIR/compare-content.json" 2>/dev/null
@@ -1700,14 +1663,14 @@ compare_local_remote_file() {
     printf 'Não foi possível decodificar o conteúdo remoto.\n'
     return 1
   fi
-  remote_date=$(api GET "/repos/$GITHUB_USER/$encoded_repo/commits?path=$encoded_path&sha=$(urlencode "$selected_branch")&per_page=1" "" "$SESSION_DIR/compare-commits.json" && jq -r '.[0].commit.committer.date // .[0].commit.author.date // "indisponível"' "$SESSION_DIR/compare-commits.json" 2>/dev/null)
+  remote_date=$(api GET "/repos/$GITHUB_USER/$encoded_repo/commits?path=$encoded_path&sha=$(urlencode "$branch")&per_page=1" "" "$SESSION_DIR/compare-commits.json" && jq -r '.[0].commit.committer.date // .[0].commit.author.date // "indisponível"' "$SESSION_DIR/compare-commits.json" 2>/dev/null)
   [ -n "$remote_date" ] || remote_date='indisponível'
-  printf '\n============================================================\n'
+  printf '\n=== COMPARAÇÃO LOCAL / GITHUB ===\n'
   printf 'ARQUIVO LOCAL  : %s\n' "$local_path"
   printf 'DATA LOCAL     : %s\n' "$local_date"
-  printf 'REPOSITÓRIO    : %s/%s\n' "$GITHUB_USER" "$selected_repo"
-  printf 'BRANCH REMOTA  : %s\n' "$selected_branch"
-  printf 'CAMINHO REMOTO : %s\n' "$selected_path"
+  printf 'REPOSITÓRIO    : %s/%s\n' "$GITHUB_USER" "$repo"
+  printf 'BRANCH REMOTA  : %s\n' "$branch"
+  printf 'CAMINHO REMOTO : %s\n' "$path"
   printf 'DATA REMOTA    : %s (último commit)\n' "$remote_date"
   printf '============================================================\n'
   diff_status=0
@@ -1717,7 +1680,7 @@ compare_local_remote_file() {
     1) printf 'Resultado: Arquivos diferentes.\nDiferenças: local (-) / remoto (+)\n';;
     *) printf 'Erro: comparação binária não concluída.\n'; return 1;;
   esac
-  if diff -u --label "LOCAL: $file" --label "REMOTO: $selected_repo/$selected_path ($selected_branch)" "$local_path" "$temp_remote"; then
+  if diff -u --label "LOCAL: $file" --label "REMOTO: $repo/$path ($branch)" "$local_path" "$temp_remote"; then
     :
   else
     diff_status=$?
@@ -2267,103 +2230,167 @@ list_remote_folder_files() {
 }
 
 move_remote_files() {
-  local mode="$1" source_folder destination_folder repo_encoded branch_encoded
-  local source_path relative_path destination_path source_encoded destination_encoded
-  local source_sha target_status target_sha answer payload status
-  local requested_file matched_path candidate
+  local mode="$1" source_repo source_repo_encoded source_branch source_default source_folder
+  local destination_repo destination_repo_encoded destination_branch destination_default destination_folder
+  local source_path relative_path destination_path destination_encoded target_status answer
+  local selected_numbers index item source_encoded source_sha payload status moved failed
+  local -a source_paths=() selected_paths=() destination_paths=() indexes=()
+  local -A seen_indexes=() seen_destinations=()
   ensure_login || return 1
-  if [ "$mode" = "main" ]; then printf '\n=== MOVER ARQUIVO NA MAIN ===\n'; else printf '\n=== MOVER ARQUIVO NA BRANCH SECUNDÁRIA ===\n'; fi
-  choose_repository_branch "$mode" || return $?
-  remote_pick_tree source_folder "$SELECTED_REPO" "$SELECTED_BRANCH" tree existing || return $?
-  source_folder=${source_folder#/}; source_folder=${source_folder%/}
-  if [ -n "$source_folder" ]; then validate_remote_folder "$source_folder" || { printf 'Caminho de origem inválido.\n'; return 1; }; fi
-  remote_file_paths "$SELECTED_REPO" "$SELECTED_BRANCH" "$source_folder" || return 1
-  if [ ! -s "$SESSION_DIR/remote-files-paths.txt" ]; then printf 'Nenhum arquivo encontrado na origem.\n'; return 0; fi
-  remote_pick_list_file matched_path "$source_folder" || return $?
-  requested_file="${matched_path##*/}"
-  if [ -z "$matched_path" ]; then
-    printf 'Arquivo "%s" não encontrado na pasta de origem.\n' "$requested_file"
-    return 1
-  fi
-  source_path="$matched_path"
-  if ! jq -e --arg p "$source_path" 'any(.tree[]; .path==$p and .mode=="100644")' "$SESSION_DIR/remote-files-tree.json" >/dev/null; then
-    printf "Erro: arquivo especial ou executável; movimentação bloqueada para preservar atributos Git.\n"; return 1
-  fi
-  printf '\nArquivo selecionado: %s\n' "$source_path"
-  remote_pick_tree destination_folder "$SELECTED_REPO" "$SELECTED_BRANCH" tree destination || return $?
-  destination_folder=${destination_folder#/}; destination_folder=${destination_folder%/}
-  if [ -n "$destination_folder" ]; then validate_remote_folder "$destination_folder" || { printf 'Caminho de destino inválido.\n'; return 1; }; fi
-  relative_path=${source_path##*/}
-  if [ -n "$destination_folder" ]; then destination_path="$destination_folder/$relative_path"; else destination_path="$relative_path"; fi
-  if [ "$source_path" = "$destination_path" ]; then printf 'Origem e destino são iguais; nada a mover.\n'; return 0; fi
-  if jq -e --arg p "$destination_path" 'any(.tree[]; .path==$p and .mode!="100644")' "$SESSION_DIR/pick-tree.json" >/dev/null 2>&1; then
-    printf "Erro: destino especial ou executável; origem preservada.\n"; return 1
-  fi
-  printf '\nOrigem  : %s\n' "$source_path"
-  printf 'Destino : %s\n' "$destination_path"
-  printf 'Confirma mover este arquivo? (s/n): '
-  gui_read answer
-  case "$answer" in s|S|sim|SIM) ;; *) printf 'Operação cancelada.\n'; return 130 ;; esac
-  repo_encoded=$(urlencode "$SELECTED_REPO") || return 1
-  branch_encoded=$(urlencode "$SELECTED_BRANCH") || return 1
-  source_encoded=$(urlencode_path "$source_path") || { printf 'Falha ao codificar origem.\n'; return 1; }
-  destination_encoded=$(urlencode_path "$destination_path") || { printf 'Falha ao codificar destino.\n'; return 1; }
-  status=$(github_curl -sS -o "$SESSION_DIR/move-source.json" -w '%{http_code}' \
-    -H 'Accept: application/vnd.github+json' \
-    -H "X-GitHub-Api-Version: $API_VERSION" \
-    "$API_URL/repos/$GITHUB_USER/$repo_encoded/contents/$source_encoded?ref=$branch_encoded") || status=000
-  if [ "$status" != 200 ]; then printf 'Falha ao ler origem: %s (HTTP %s)\n' "$source_path" "$status"; return 1; fi
-  source_sha=$(jq -r '.sha // empty' "$SESSION_DIR/move-source.json")
-  if [ -z "$source_sha" ] || ! jq -e '.content and (.encoding == "base64")' "$SESSION_DIR/move-source.json" >/dev/null 2>&1; then
-    printf 'Não foi possível obter conteúdo/SHA de %s.\n' "$source_path"; return 1
-  fi
-  jq -r '.content' "$SESSION_DIR/move-source.json" | tr -d '\r\n' > "$SESSION_DIR/move-content.b64" || { printf 'Falha ao preparar conteúdo.\n'; return 1; }
-  target_status=$(github_curl -sS -o "$SESSION_DIR/move-target.json" -w '%{http_code}' \
-    -H 'Accept: application/vnd.github+json' \
-    -H "X-GitHub-Api-Version: $API_VERSION" \
-    "$API_URL/repos/$GITHUB_USER/$repo_encoded/contents/$destination_encoded?ref=$branch_encoded") || target_status=000
-  target_sha=""
-  case "$target_status" in
-    200)
-      target_sha=$(jq -r 'if .type=="file" then .sha // empty else empty end' "$SESSION_DIR/move-target.json")
-      [ -n "$target_sha" ] || { printf "Erro: destino não é arquivo regular ou SHA indisponível.\n"; return 1; }
-      printf '\nDestino já existe: %s\n' "$destination_path"
-      printf 'Digite A para ATUALIZAR o destino ou M para MANTER o destino e cancelar: '
-      gui_read answer
-      case "$answer" in A|a|ATUALIZA|atualiza) ;; *) printf 'Destino mantido; origem preservada: %s\n' "$source_path"; return 130 ;; esac
-      [ -n "$target_sha" ] || { printf 'SHA do destino indisponível.\n'; return 1; }
-      ;;
-    404) ;;
-    *) printf 'Falha ao verificar destino %s (HTTP %s).\n' "$destination_path" "$target_status"; return 1 ;;
-  esac
-  if ! jq -n --arg message "Mover $source_path para $destination_path via GIT-MENU Desktop" \
-    --rawfile content "$SESSION_DIR/move-content.b64" --arg branch "$SELECTED_BRANCH" --arg sha "$target_sha" \
-    '{message:$message,content:$content,branch:$branch} + (if $sha != "" then {sha:$sha} else {} end)' \
-    > "$SESSION_DIR/move-upload-payload.json"; then
-    printf 'Falha ao preparar destino: %s\n' "$destination_path"; return 1
-  fi
-  status=$(github_curl -sS -o "$SESSION_DIR/move-upload.json" -w '%{http_code}' -X PUT \
-    -H 'Accept: application/vnd.github+json' \
-    -H "X-GitHub-Api-Version: $API_VERSION" -H 'Content-Type: application/json' \
-    --data-binary "@$SESSION_DIR/move-upload-payload.json" \
-    "$API_URL/repos/$GITHUB_USER/$repo_encoded/contents/$destination_encoded") || status=000
-  case "$status" in 200|201) ;; *) printf 'Falha ao gravar destino %s (HTTP %s); origem preservada.\n' "$destination_path" "$status"; return 1 ;; esac
-  if ! jq -e --arg sha "$source_sha" '.content.sha == $sha and (.commit.sha|type=="string")' "$SESSION_DIR/move-upload.json" >/dev/null; then
-    printf "Erro: destino não confirmado por SHA; origem preservada.\n"; return 1
-  fi
-  payload=$(jq -n --arg message "Remover origem após mover para $destination_path" --arg sha "$source_sha" --arg branch "$SELECTED_BRANCH" '{message:$message,sha:$sha,branch:$branch}') || { printf 'Destino gravado, mas não foi possível preparar a remoção da origem.\n'; return 1; }
-  status=$(github_curl -sS -o "$SESSION_DIR/move-delete.json" -w '%{http_code}' -X DELETE \
-    -H 'Accept: application/vnd.github+json' \
-    -H "X-GitHub-Api-Version: $API_VERSION" -H 'Content-Type: application/json' \
-    --data-binary "$payload" \
-    "$API_URL/repos/$GITHUB_USER/$repo_encoded/contents/$source_encoded") || status=000
-  if [ "$status" = 200 ] || [ "$status" = 204 ]; then
-    printf '\nMovido com sucesso: %s -> %s\n' "$source_path" "$destination_path"
+  if [[ "$mode" == main ]]; then
+    printf '\n=== MOVER ARQUIVO NA MAIN ===\n'
   else
-    printf 'Destino gravado, mas falhou a remoção da origem %s (HTTP %s).\n' "$source_path" "$status"
-    printf 'Verifique antes de repetir.\n'
+    printf '\n=== MOVER ARQUIVO NA BRANCH SECUNDÁRIA ===\n'
+  fi
+  printf '\n=== ORIGEM NO GITHUB ===\n'
+  remote_pick_repository source_repo || return $?
+  valid_name "$source_repo" || { printf 'Repositório de origem inválido.\n'; return 1; }
+  source_repo_encoded=$(urlencode "$source_repo") || return 1
+  api GET "/repos/$GITHUB_USER/$source_repo_encoded" "" "$SESSION_DIR/move-source-repo.json" || return 1
+  source_default=$(jq -er '.default_branch | strings | select(length>0)' "$SESSION_DIR/move-source-repo.json") || { printf 'Branch principal da origem indisponível.\n'; return 1; }
+  if [[ "$mode" == main ]]; then
+    source_branch="$source_default"
+  else
+    remote_pick_branch source_branch "$source_repo" "$source_default" secondary || return $?
+    [[ -n "$source_branch" && "$source_branch" != "$source_default" ]] || { printf 'Selecione uma branch secundária de origem.\n'; return 1; }
+  fi
+  printf 'Repositório de origem: %s\nBranch de origem: %s\n' "$source_repo" "$source_branch"
+  printf '\nSelecione a pasta remota de origem; pressione ENTER na raiz para usar a raiz do repositório.\n'
+  remote_pick_tree source_folder "$source_repo" "$source_branch" tree existing || return $?
+  remote_file_paths "$source_repo" "$source_branch" "$source_folder" || return 1
+  if [[ -n "$source_folder" ]] && ! jq -e --arg p "$source_folder" 'any(.tree[]; .type=="tree" and .path==$p)' "$SESSION_DIR/remote-files-tree.json" >/dev/null; then
+    printf 'A pasta de origem não existe na branch selecionada: %s\n' "$source_folder"
     return 1
   fi
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    if jq -e --arg p "$item" 'any(.tree[]; .path==$p and .mode=="100644")' "$SESSION_DIR/remote-files-tree.json" >/dev/null; then
+      source_paths+=("$item")
+    fi
+  done < "$SESSION_DIR/remote-files-paths.txt"
+  (("${#source_paths[@]}")) || { printf 'Nenhum arquivo regular disponível na pasta de origem do GitHub.\n'; return 1; }
+  printf '\nArquivos remotos disponíveis em %s:\n' "${source_folder:-/}"
+  nav_begin
+  for ((index=0; index<${#source_paths[@]}; index++)); do
+    nav_item "$((index+1))" "${source_paths[index]}"
+    [[ "${GUI_EMBEDDED:-0}" == 1 ]] || printf '[%d] %s\n' "$((index+1))" "${source_paths[index]}"
+  done
+  nav_choices "${#source_paths[@]}"
+  while :; do
+    printf 'Arquivos por número (clique em vários ou digite separados por vírgula; Enviar confirma): '
+    gui_read selected_numbers
+    [[ -n "$selected_numbers" ]] || { printf 'Selecione ao menos um arquivo.\n'; continue; }
+    selected_numbers=${selected_numbers//,/ }
+    read -r -a indexes <<< "$selected_numbers"
+    selected_paths=(); seen_indexes=()
+    local invalid_selection=0
+    for index in "${indexes[@]}"; do
+      [[ "$index" =~ ^[1-9][0-9]{0,8}$ ]] || { invalid_selection=1; break; }
+      (( 10#$index <= ${#source_paths[@]} )) || { invalid_selection=1; break; }
+      item=${source_paths[10#$index-1]}
+      if [[ -z "${seen_indexes[$index]+x}" ]]; then
+        selected_paths+=("$item")
+        seen_indexes[$index]=1
+      fi
+    done
+    (( invalid_selection == 0 && ${#selected_paths[@]} > 0 )) && break
+    printf 'Seleção inválida. Use números da lista separados por vírgula.\n'
+  done
+  printf '\n=== DESTINO NO GITHUB ===\n'
+  printf '[1] Repositório de destino (depois selecione a branch)\n[2] Branch no repositório de origem\n'
+  while :; do
+    ask answer 'Destino — [1] Repositório | [2] Branch da origem | [0] Cancelar:'
+    case "$answer" in
+      1|r|R)
+        remote_pick_repository destination_repo || return $?
+        valid_name "$destination_repo" || { printf 'Repositório de destino inválido.\n'; return 1; }
+        destination_repo_encoded=$(urlencode "$destination_repo") || return 1
+        api GET "/repos/$GITHUB_USER/$destination_repo_encoded" "" "$SESSION_DIR/move-destination-repo.json" || return 1
+        destination_default=$(jq -er '.default_branch | strings | select(length>0)' "$SESSION_DIR/move-destination-repo.json") || { printf 'Branch principal do destino indisponível.\n'; return 1; }
+        remote_pick_branch destination_branch "$destination_repo" "$destination_default" all || return $?
+        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
+        break
+        ;;
+      2|b|B)
+        destination_repo="$source_repo"
+        destination_repo_encoded="$source_repo_encoded"
+        remote_pick_branch destination_branch "$source_repo" "$source_default" all || return $?
+        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
+        break
+        ;;
+      0|'') return 130;;
+      *) printf 'Escolha 1, 2 ou 0.\n';;
+    esac
+  done
+  api GET "/repos/$GITHUB_USER/$destination_repo_encoded/branches/$(urlencode "$destination_branch")" "" "$SESSION_DIR/move-destination-branch.json" || return 1
+  printf 'Repositório de destino: %s\nBranch de destino: %s\n' "$destination_repo" "$destination_branch"
+  printf '\nSelecione a pasta remota de destino; pressione ENTER na raiz para mover para a raiz do repositório.\n'
+  remote_pick_tree destination_folder "$destination_repo" "$destination_branch" tree existing || return $?
+  for source_path in "${selected_paths[@]}"; do
+    if [[ -n "$source_folder" ]]; then relative_path=${source_path#"$source_folder"/}; else relative_path="$source_path"; fi
+    [[ "$relative_path" != "$source_path" || -z "$source_folder" ]] || { printf 'Caminho de origem fora da pasta selecionada: %s\n' "$source_path"; return 1; }
+    if [[ -n "$destination_folder" ]]; then destination_path="$destination_folder/$relative_path"; else destination_path="$relative_path"; fi
+    if [[ "$source_repo" == "$destination_repo" && "$source_branch" == "$destination_branch" && "$source_path" == "$destination_path" ]]; then
+      printf 'Origem e destino são iguais para %s. Nenhum arquivo foi movido.\n' "$source_path"
+      return 1
+    fi
+    [[ -z "${seen_destinations[$destination_path]+x}" ]] || { printf 'Dois arquivos seriam gravados no mesmo destino: %s\n' "$destination_path"; return 1; }
+    seen_destinations[$destination_path]=1
+    destination_paths+=("$destination_path")
+  done
+  for destination_path in "${destination_paths[@]}"; do
+    destination_encoded=$(urlencode_path "$destination_path") || return 1
+    target_status=$(github_curl -sS -o "$SESSION_DIR/move-target.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$destination_repo_encoded/contents/$destination_encoded?ref=$(urlencode "$destination_branch")") || target_status=000
+    case "$target_status" in
+      404) ;;
+      200) printf 'Destino já existe: %s/%s/%s. Nenhum arquivo foi movido.\n' "$destination_repo" "$destination_branch" "$destination_path"; return 1;;
+      *) printf 'Não foi possível validar o destino %s (HTTP %s). Nenhum arquivo foi movido.\n' "$destination_path" "$target_status"; jq -r '.message // empty' "$SESSION_DIR/move-target.json" 2>/dev/null; return 1;;
+    esac
+  done
+  printf '\n=== PRÉVIA DA MOVIMENTAÇÃO ===\n'
+  printf 'Origem: %s / %s / %s\nDestino: %s / %s / %s\nArquivos: %s\n' "$source_repo" "$source_branch" "${source_folder:-/}" "$destination_repo" "$destination_branch" "${destination_folder:-/}" "${#selected_paths[@]}"
+  for ((index=0; index<${#selected_paths[@]}; index++)); do
+    printf '  %s  ->  %s\n' "${selected_paths[index]}" "${destination_paths[index]}"
+  done
+  ask answer 'Confirma mover os arquivos remotos listados? [1] Mover | [0] Cancelar:'
+  case "$answer" in 1|s|S|sim|SIM) :;; *) printf 'Operação cancelada. Nenhum arquivo foi alterado.\n'; return 130;; esac
+  moved=0; failed=0
+  for ((index=0; index<${#selected_paths[@]}; index++)); do
+    source_path=${selected_paths[index]}; destination_path=${destination_paths[index]}
+    source_encoded=$(urlencode_path "$source_path") || { failed=$((failed+1)); continue; }
+    destination_encoded=$(urlencode_path "$destination_path") || { failed=$((failed+1)); continue; }
+    if ! api GET "/repos/$GITHUB_USER/$source_repo_encoded/contents/$source_encoded?ref=$(urlencode "$source_branch")" "" "$SESSION_DIR/move-source.json"; then
+      printf '[FALHA] Não foi possível ler a origem remota: %s\n' "$source_path"; failed=$((failed+1)); continue
+    fi
+    source_sha=$(jq -er '.sha | strings | select(length>0)' "$SESSION_DIR/move-source.json") || { printf '[FALHA] SHA da origem indisponível: %s\n' "$source_path"; failed=$((failed+1)); continue; }
+    if ! jq -e '.type=="file" and .encoding=="base64" and (.content|type=="string")' "$SESSION_DIR/move-source.json" >/dev/null; then
+      printf '[FALHA] Conteúdo remoto não disponível pela API: %s\n' "$source_path"; failed=$((failed+1)); continue
+    fi
+    if ! jq -n --arg message "Mover $source_path para $destination_repo/$destination_branch/$destination_path via GIT-MENU Desktop" --arg branch "$destination_branch" --slurpfile source "$SESSION_DIR/move-source.json" '{message:$message,branch:$branch,content:($source[0].content|gsub("[\\r\\n]";""))}' > "$SESSION_DIR/move-upload-payload.json"; then
+      printf '[FALHA] Não foi possível preparar o destino: %s\n' "$destination_path"; failed=$((failed+1)); continue
+    fi
+    status=$(github_curl -sS -o "$SESSION_DIR/move-upload.json" -w '%{http_code}' -X PUT \
+      -H 'Accept: application/vnd.github+json' \
+      -H "X-GitHub-Api-Version: $API_VERSION" \
+      -H 'Content-Type: application/json' \
+      --data-binary "@$SESSION_DIR/move-upload-payload.json" \
+      "$API_URL/repos/$GITHUB_USER/$destination_repo_encoded/contents/$destination_encoded") || status=000
+    case "$status" in
+      200|201) ;;
+      *) printf '[FALHA] Destino não gravado (HTTP %s); origem preservada: %s\n' "$status" "$source_path"; jq -r '.message // empty, (.errors[]? | if type=="object" then to_entries | map("\(.key)=\(.value|tostring)") | join(", ") else tostring end)' "$SESSION_DIR/move-upload.json" 2>/dev/null; failed=$((failed+1)); continue;;
+    esac
+    if ! jq -e --arg p "$destination_path" '(.content.path==$p) and (.commit.sha|type=="string")' "$SESSION_DIR/move-upload.json" >/dev/null; then
+      printf '[FALHA] A API não confirmou o destino; origem preservada: %s\n' "$source_path"; failed=$((failed+1)); continue
+    fi
+    payload=$(jq -n --arg message "Remover origem após mover para $destination_repo/$destination_branch/$destination_path" --arg sha "$source_sha" --arg branch "$source_branch" '{message:$message,sha:$sha,branch:$branch}') || { printf '[ATENÇÃO] Destino gravado; origem mantida: %s\n' "$source_path"; failed=$((failed+1)); continue; }
+    if ! api DELETE "/repos/$GITHUB_USER/$source_repo_encoded/contents/$source_encoded" "$payload" "$SESSION_DIR/move-delete.json"; then
+      printf '[ATENÇÃO] Destino gravado, mas origem não removida: %s\n' "$source_path"; failed=$((failed+1)); continue
+    fi
+    moved=$((moved+1))
+    printf '[OK] %s/%s/%s -> %s/%s/%s\n' "$source_repo" "$source_branch" "$source_path" "$destination_repo" "$destination_branch" "$destination_path"
+  done
+  printf '\nRESUMO: %s movido(s), %s com falha, de %s selecionado(s).\n' "$moved" "$failed" "${#selected_paths[@]}"
+  (( failed == 0 ))
 }
 list_main_repository_files() { list_remote_folder_files "main"; }
 list_secondary_branch_files() { list_remote_folder_files "secondary"; }
@@ -2372,11 +2399,13 @@ move_secondary_branch_files() { move_remote_files "secondary"; }
 
 move_all_files_bulk() {
   local mode="$1" source_folder="${2:-}" destination_folder repo branch repo_encoded branch_encoded
+  local destination_repo destination_branch destination_repo_encoded destination_default choice
   local source_path base_name destination_path source_encoded destination_encoded
   local source_status source_sha target_status target_sha payload status total moved failed answer i
   local -a paths=() destinations=()
   ensure_login || return 1
   printf '\n=== MOVIMENTAÇÃO EM LOTE DE ARQUIVOS ===\n'
+  printf '\n=== ORIGEM NO GITHUB ===\n'
   remote_pick_repository repo || return $?
   valid_name "$repo" || { printf 'Nome de repositório inválido.\n'; return 1; }
   repo_encoded=$(urlencode "$repo") || return 1
@@ -2395,33 +2424,61 @@ move_all_files_bulk() {
     printf 'Esta opção exige uma branch secundária, diferente de %s.\n' "$DEFAULT_BRANCH"; return 1
   fi
   SELECTED_REPO="$repo"; SELECTED_BRANCH="$branch"
+  printf 'Repositório de origem: %s\nBranch de origem: %s\n' "$repo" "$branch"
+  printf '\nSelecione a pasta remota de origem; pressione ENTER na raiz para usar a raiz do repositório.\n'
   remote_pick_tree source_folder "$repo" "$branch" tree existing || return $?
-  source_folder=${source_folder#/}; source_folder=${source_folder%/}
-  if [ -n "$source_folder" ]; then
-    validate_remote_folder "$source_folder" || { printf 'Diretório de origem inválido.\n'; return 1; }
+  remote_file_paths "$repo" "$branch" "$source_folder" || return 1
+  if [ -n "$source_folder" ] && ! jq -e --arg p "$source_folder" 'any(.tree[]; .type=="tree" and .path==$p)' "$SESSION_DIR/remote-files-tree.json" >/dev/null; then
+    printf 'A pasta de origem não existe na branch selecionada: %s\n' "$source_folder"
+    return 1
   fi
-  remote_pick_tree destination_folder "$repo" "$branch" tree destination || return $?
-  destination_folder=${destination_folder#/}; destination_folder=${destination_folder%/}
-  if [ -n "$destination_folder" ]; then
-    validate_remote_folder "$destination_folder" || { printf 'Diretório de destino inválido.\n'; return 1; }
-  fi
-  if [ "$destination_folder" = "$source_folder" ] || { [ -n "$source_folder" ] && [[ "$destination_folder" == "$source_folder/"* ]]; }; then
+  printf 'Pasta de origem: %s\n' "${source_folder:-/}"
+  printf '\n=== DESTINO NO GITHUB ===\n'
+  printf '[1] Escolher repositório de destino e branch\n[2] Escolher branch no repositório de origem\n'
+  while :; do
+    ask choice 'Destino — [1] Repositório | [2] Branch da origem | [0] Cancelar:'
+    case "$choice" in
+      1|r|R)
+        remote_pick_repository destination_repo || return $?
+        valid_name "$destination_repo" || { printf 'Repositório de destino inválido.\n'; return 1; }
+        destination_repo_encoded=$(urlencode "$destination_repo") || return 1
+        api GET "/repos/$GITHUB_USER/$destination_repo_encoded" "" "$SESSION_DIR/bulk-destination-repo.json" || return 1
+        destination_default=$(jq -er '.default_branch | strings | select(length>0)' "$SESSION_DIR/bulk-destination-repo.json") || { printf 'Branch principal do destino indisponível.\n'; return 1; }
+        remote_pick_branch destination_branch "$destination_repo" "$destination_default" all || return $?
+        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
+        break
+        ;;
+      2|b|B)
+        destination_repo="$repo"
+        destination_repo_encoded="$repo_encoded"
+        remote_pick_branch destination_branch "$repo" "$DEFAULT_BRANCH" all || return $?
+        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
+        break
+        ;;
+      0|'') return 130 ;;
+      *) printf 'Escolha 1, 2 ou 0.\n' ;;
+    esac
+  done
+  api GET "/repos/$GITHUB_USER/$destination_repo_encoded/branches/$(urlencode "$destination_branch")" "" "$SESSION_DIR/bulk-destination-branch.json" || return 1
+  printf 'Repositório de destino: %s\nBranch de destino: %s\n' "$destination_repo" "$destination_branch"
+  printf '\nSelecione a pasta remota de destino; pressione ENTER na raiz para mover para a raiz do repositório.\n'
+  remote_pick_tree destination_folder "$destination_repo" "$destination_branch" tree existing || return $?
+  if [[ "$destination_repo" == "$repo" && "$destination_branch" == "$branch" ]] && { [ "$destination_folder" = "$source_folder" ] || { [ -n "$source_folder" ] && [[ "$destination_folder" == "$source_folder/"* ]]; }; }; then
     printf 'Destino não pode ser a própria origem nem uma subpasta dela.\n'; return 1
   fi
-  remote_file_paths "$SELECTED_REPO" "$SELECTED_BRANCH" "$source_folder" || return 1
   if [ "$(jq -r '.truncated // false' "$SESSION_DIR/remote-files-tree.json")" = "true" ]; then
     printf 'A listagem da árvore do GitHub veio truncada. Operação cancelada para evitar mover apenas parte dos arquivos.\n'
     return 1
   fi
   while IFS= read -r source_path; do
     [ -n "$source_path" ] || continue
-    if [[ -z "$source_folder" && -n "$destination_folder" && "$source_path" == "$destination_folder/"* ]]; then continue; fi
+    if [[ "$destination_repo" == "$repo" && "$destination_branch" == "$branch" && -z "$source_folder" && -n "$destination_folder" && "$source_path" == "$destination_folder/"* ]]; then continue; fi
     if ! jq -e --arg p "$source_path" 'any(.tree[]; .path==$p and .mode=="100644")' "$SESSION_DIR/remote-files-tree.json" >/dev/null; then
       printf "Erro: arquivo especial ou executável na origem: %s. Nenhuma alteração realizada.\n" "$source_path"; return 1
     fi
     base_name=${source_path#"${source_folder:+$source_folder/}"}
     [ -n "$destination_folder" ] && destination_path="$destination_folder/$base_name" || destination_path="$base_name"
-    [ "$source_path" = "$destination_path" ] && continue
+    [[ "$repo" == "$destination_repo" && "$branch" == "$destination_branch" && "$source_path" == "$destination_path" ]] && continue
     paths+=("$source_path")
     destinations+=("$destination_path")
   done < "$SESSION_DIR/remote-files-paths.txt"
@@ -2437,20 +2494,20 @@ move_all_files_bulk() {
   done
   for destination_path in "${destinations[@]}"; do
     destination_encoded=$(urlencode_path "$destination_path") || return 1
-    target_status=$(github_curl -sS -o "$SESSION_DIR/bulk-preflight.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$repo_encoded/contents/$destination_encoded?ref=$(urlencode "$SELECTED_BRANCH")") || target_status=000
+    target_status=$(github_curl -sS -o "$SESSION_DIR/bulk-preflight.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$destination_repo_encoded/contents/$destination_encoded?ref=$(urlencode "$destination_branch")") || target_status=000
     case "$target_status" in
       404) ;;
       200) printf 'Destino já existe: %s. Nenhum arquivo foi alterado. Escolha outra pasta de destino.\n' "$destination_path"; return 1 ;;
       *) printf 'Não foi possível validar o destino %s (HTTP %s). Nenhum arquivo foi alterado.\n' "$destination_path" "$target_status"; return 1 ;;
     esac
   done
-  printf '\nRepositório: %s\nBranch: %s\nArquivos selecionados: %s\nDestino: %s\n' "$SELECTED_REPO" "$SELECTED_BRANCH" "$total" "${destination_folder:-/}"
+  printf '\n=== PRÉVIA DA MOVIMENTAÇÃO ===\n'
+  printf 'Origem: %s / %s / %s\nDestino: %s / %s / %s\nArquivos selecionados: %s\n' "$repo" "$branch" "${source_folder:-/}" "$destination_repo" "$destination_branch" "${destination_folder:-/}" "$total"
   printf '\nPrévia da movimentação:\n'
   for ((i=0; i<total; i++)); do printf '  %s  ->  %s\n' "${paths[$i]}" "${destinations[$i]}"; done
-  printf '\nConfirma mover TODOS os arquivos listados? (s/n): '
-  gui_read answer
-  case "$answer" in s|S|sim|SIM) ;; *) printf 'Operação cancelada.\n'; return 130 ;; esac
-  branch_encoded=$(urlencode "$SELECTED_BRANCH") || return 1
+  ask answer 'Confirma mover TODOS os arquivos listados? [1] Mover | [0] Cancelar:'
+  case "$answer" in 1|s|S|sim|SIM) ;; *) printf 'Operação cancelada. Nenhum arquivo foi alterado.\n'; return 130 ;; esac
+  branch_encoded=$(urlencode "$branch") || return 1
   moved=0; failed=0
   for ((i=0; i<total; i++)); do
     source_path=${paths[$i]}; destination_path=${destinations[$i]}
@@ -2463,17 +2520,17 @@ move_all_files_bulk() {
       printf '[FALHA] Conteúdo não disponível pela API (possível arquivo acima do limite de Contents API): %s\n' "$source_path"; failed=$((failed+1)); continue
     fi
     jq -r '.content' "$SESSION_DIR/bulk-source.json" | tr -d '\r\n' > "$SESSION_DIR/bulk-content.b64" || { failed=$((failed+1)); continue; }
-    target_status=$(github_curl -sS -o "$SESSION_DIR/bulk-target.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$repo_encoded/contents/$destination_encoded?ref=$branch_encoded") || target_status=000
+    target_status=$(github_curl -sS -o "$SESSION_DIR/bulk-target.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$destination_repo_encoded/contents/$destination_encoded?ref=$(urlencode "$destination_branch")") || target_status=000
     target_sha=""
     case "$target_status" in
       404) ;;
       200) printf '[PULADO] O destino já existe: %s (nenhum arquivo será sobrescrito).\n' "$destination_path"; failed=$((failed+1)); continue ;;
       *) printf '[FALHA] Verificação do destino %s (HTTP %s).\n' "$destination_path" "$target_status"; failed=$((failed+1)); continue ;;
     esac
-    if ! jq -n --arg message "Mover $source_path para $destination_path" --rawfile content "$SESSION_DIR/bulk-content.b64" --arg branch "$SELECTED_BRANCH" '{message:$message,content:$content,branch:$branch}' > "$SESSION_DIR/bulk-upload.json"; then failed=$((failed+1)); continue; fi
-    status=$(github_curl -sS -o "$SESSION_DIR/bulk-upload-result.json" -w '%{http_code}' -X PUT -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" -H 'Content-Type: application/json' --data-binary "@$SESSION_DIR/bulk-upload.json" "$API_URL/repos/$GITHUB_USER/$repo_encoded/contents/$destination_encoded") || status=000
+    if ! jq -n --arg message "Mover $source_path para $destination_repo/$destination_branch/$destination_path" --rawfile content "$SESSION_DIR/bulk-content.b64" --arg branch "$destination_branch" '{message:$message,content:$content,branch:$branch}' > "$SESSION_DIR/bulk-upload.json"; then failed=$((failed+1)); continue; fi
+    status=$(github_curl -sS -o "$SESSION_DIR/bulk-upload-result.json" -w '%{http_code}' -X PUT -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" -H 'Content-Type: application/json' --data-binary "@$SESSION_DIR/bulk-upload.json" "$API_URL/repos/$GITHUB_USER/$destination_repo_encoded/contents/$destination_encoded") || status=000
     case "$status" in 200|201) ;; *) printf '[FALHA] Upload de %s (HTTP %s); origem preservada.\n' "$destination_path" "$status"; failed=$((failed+1)); continue ;; esac
-    if ! jq -e --arg sha "$source_sha" '.content.sha == $sha and (.commit.sha|type=="string")' "$SESSION_DIR/bulk-upload-result.json" >/dev/null; then
+    if ! jq -e --arg p "$destination_path" '.content.path == $p and (.commit.sha|type=="string")' "$SESSION_DIR/bulk-upload-result.json" >/dev/null; then
       printf "[FALHA] Destino não confirmado por SHA: %s; origem preservada.\n" "$destination_path"; failed=$((failed+1)); continue
     fi
     payload=$(jq -n --arg message "Remover origem após movimentação para $destination_path" --arg sha "$source_sha" --arg branch "$SELECTED_BRANCH" '{message:$message,sha:$sha,branch:$branch}') || { printf '[ATENÇÃO] Destino gravado; falha ao preparar remoção de %s.\n' "$source_path"; failed=$((failed+1)); continue; }
@@ -2819,7 +2876,9 @@ copy_local_file() {
   local dir source target dest_dir answer
   dir="$(get_local_base_dir)" || return 1
   printf '\n=== COPIAR ARQUIVO LOCAL ===\n'
+  printf '\n=== ORIGEM LOCAL ===\n'
   select_local_name "$dir" source dir || return $?
+  printf '\n=== DESTINO LOCAL ===\n'
   dest_dir=$dir
   select_local_directory "$dest_dir" dest_dir || return $?
   printf 'Nome da cópia (ENTER = nome original): '; gui_read target
@@ -4167,7 +4226,7 @@ class App:
     x=0; y=max(0,(sh-height)//2)
     root.geometry(f"{width}x{height}+{x}+{y}")
     root.minsize(min(980,sw),min(560,sh))
-    self.user=""; self.token=""; self.busy=False; self.proc=None; self.input_queue=None; self.refresh_job=None; self.active_report=None; self.closing=False; self.task_window=None; self.active_task=None; self.next_task=None; self.cancel_event=None; self.session_expiry_job=None
+    self.user=""; self.token=""; self.busy=False; self.proc=None; self.input_queue=None; self.refresh_job=None; self.active_report=None; self.closing=False; self.task_window=None; self.active_task=None; self.next_task=None; self.cancel_event=None; self.session_expiry_job=None; self.multi_select_mode=False; self.multi_select_values=set(); self.multi_marker_widgets=[]
     import tkinter.font as tkfont
     for font_name in ("TkDefaultFont","TkTextFont","TkMenuFont","TkHeadingFont","TkCaptionFont","TkSmallCaptionFont","TkIconFont","TkTooltipFont"):
       try: tkfont.nametofont(font_name).configure(family="DejaVu Sans")
@@ -4388,13 +4447,13 @@ class App:
     title.pack(fill="x",pady=(0,5)); title.pack_propagate(False)
     tl=tk.Label(title,text=name,bg=heading_bg,fg=heading_fg,font=("DejaVu Sans",10,"bold"),padx=3,pady=2,anchor="center",justify="center",wraplength=100)
     tl.pack(fill="both",expand=True)
-    for n,label in items:
+    for local_number,(n,label) in enumerate(items,1):
       line=tk.Frame(box,bg=surface,highlightthickness=0); line.pack(fill="both",expand=True,pady=1)
-      number=tk.Label(line,text=f"{n:02d}",bg=accent,fg="#10151c",font=("DejaVu Sans",11,"bold"),width=3,pady=3)
+      number=tk.Label(line,text=f"{local_number:02d}",bg=accent,fg="#10151c",font=("DejaVu Sans",11,"bold"),width=3,pady=3)
       number.pack(side="left",fill="y",padx=(0,3))
-      button=RoundedButton(line,text=label,command=lambda x=n:self.dispatch_menu_task(x),bg=tile,fg="#e6edf3",accent="#30363d",height=30,width=20)
+      button=RoundedButton(line,text=label,command=lambda c=name,i=local_number:self.dispatch_category_task(c,i),bg=tile,fg="#e6edf3",accent="#30363d",height=30,width=20)
       button.pack(side="left",fill="both",expand=True)
-      number.bind("<Button-1>",lambda e,x=n:self.dispatch_menu_task(x)); self.bind_row_hover(line,number,button)
+      number.bind("<Button-1>",lambda e,c=name,i=local_number:self.dispatch_category_task(c,i)); self.bind_row_hover(line,number,button)
     box.bind("<Configure>",lambda e,t=tl:t.config(wraplength=max(60,e.width-24)))
     return box
   def current_local_directory(self):
@@ -4435,6 +4494,9 @@ class App:
       self.refresh_job=self.root.after(1500,self.refresh_local_directory)
   def category_label(self,name):
     return {"CONSULTAR":"CONSULTAR","COMPARAR / MOVER":"COMPARAR · MOVER","ENVIAR ARQUIVOS":"ENVIAR","CRIAR":"CRIAR","RENOMEAR":"RENOMEAR","EXCLUIR":"EXCLUIR","MUDAR pasta / LOGOFF":"PREFERÊNCIAS"}[name]
+  def local_task_number(self,n,category=None):
+    category=category or self.selected_category
+    return next((index for index,(backend,_) in enumerate(TASKS[category][1],1) if backend==n),n)
   def category_accent(self,name=None):
     if self.theme_name=="ModoDark": return THEMES[self.theme_name]["gold"]
     if self.theme_name=="ModoSombreado": return CATEGORY_COLORS_GRAY.get(name,"#bdbdbd")
@@ -4481,10 +4543,10 @@ class App:
     for index,(_,action_text) in enumerate(actions):
       action_line=tk.Frame(action_grid,bg=palette["tile"],highlightbackground=palette["border"],highlightthickness=1,padx=5,pady=6)
       action_line.grid(row=index,column=0,sticky="ew",pady=2)
-      tk.Label(action_line,text=f"{index+1:02d}",bg=palette["gold"],fg="#111827",font=("DejaVu Sans",8,"bold"),padx=3,pady=3).pack(side="left",anchor="n",padx=(0,8))
+      tk.Label(action_line,text=f"{index+1}",bg=palette["gold"],fg="#111827",font=("DejaVu Sans",8,"bold"),padx=3,pady=3).pack(side="left",anchor="n",padx=(0,8))
       action_label=tk.Label(action_line,text=action_text,bg=palette["tile"],fg=palette["text"],font=("DejaVu Sans",10,"bold"),anchor="w",justify="left",wraplength=0)
       action_label.pack(side="left",fill="x",expand=True); action_labels.append(action_label)
-    summary_label=tk.Label(card,text=f"{len(actions)} opções nesta aba · selecione uma à esquerda para ver os detalhes antes da execução.",bg=palette["info"],fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="w",justify="left",wraplength=1200,padx=10,pady=7)
+    summary_label=tk.Label(card,text=f"Esta aba tem {len(actions)} menus, numerados de 1 a {len(actions)} · selecione um à esquerda para ver os detalhes antes da execução.",bg=palette["info"],fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="w",justify="left",wraplength=1200,padx=10,pady=7)
     summary_label.grid(row=5,column=0,sticky="ew",pady=(13,0))
     card.bind("<Configure>",lambda e,labels=(description_label,summary_label):[label.configure(wraplength=max(160,e.width-12)) for label in labels])
   def style_folder_tabs(self):
@@ -4594,7 +4656,7 @@ class App:
     for local,(backend,text) in enumerate(items,1):
       row=tk.Frame(action_list,bg=palette["tile"],highlightbackground=palette["border"],highlightthickness=0,padx=2,pady=5)
       row.grid(row=local-1,column=0,sticky="ew",pady=1); row.grid_columnconfigure(1,weight=1)
-      badge=tk.Label(row,text=f"{local:02d}",bg=palette["gold"],fg=self.badge_text_color(),font=("DejaVu Sans",9,"bold"),width=3,padx=1,pady=3,anchor="center"); badge.grid(row=0,column=0,sticky="nw",padx=(0,5))
+      badge=tk.Label(row,text=f"{local}",bg=palette["gold"],fg=self.badge_text_color(),font=("DejaVu Sans",9,"bold"),width=3,padx=1,pady=3,anchor="center"); badge.grid(row=0,column=0,sticky="nw",padx=(0,5))
       name=tk.Label(row,text=text,bg=palette["tile"],fg=palette["text"],font=("DejaVu Sans",9,"bold"),anchor="w",justify="left",wraplength=0,padx=3,pady=2); name.grid(row=0,column=1,sticky="ew")
       self.action_rows[backend]=(row,badge,name)
       for widget in (row,badge,name):
@@ -4681,6 +4743,14 @@ class App:
       webbrowser.open("https://github.com/Everaldo-127/linux-xubuntu/blob/main/Documenta%C3%A7%C3%A3o/GIT-MENU-Desktop-Manual.pdf",new=2)
       return
     self.run_task(n)
+  def dispatch_category_task(self,category,local_number):
+    actions=TASKS.get(category,("",[]))[1]
+    if not isinstance(local_number,int) or local_number<1 or local_number>len(actions):
+      if hasattr(self,"status") and self.status.winfo_exists():
+        self.status.config(text="Opção inválida.",fg=self.theme_color("#ff8b85","text"))
+      return
+    backend_task=actions[local_number-1][0]
+    self.dispatch_menu_task(backend_task)
   def task_screen(self,n):
     self.task_window=self.root; self.task_profile=TASK_PROFILES[n]; self.active_task=n; self.output_layout=OutputLayout(n); self.output_palette=self.build_output_palette()
     if not hasattr(self,"visual_panel") or not self.visual_panel.winfo_exists(): self.menu_screen()
@@ -4696,7 +4766,8 @@ class App:
     palette=THEMES[self.theme_name]
     title_bg=palette["tile"]; title_fg=palette["text"]
     title=tk.Frame(self.visual_panel,bg=title_bg,highlightthickness=0,padx=10,pady=6); title.grid(row=0,column=0,sticky="ew",padx=0,pady=(1,3))
-    tk.Label(title,text=f"OPÇÃO {n:02d}  ·  {self.category_label(self.selected_category)}",bg=title_bg,fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="w",padx=3).pack(fill="x")
+    local_number=self.local_task_number(n)
+    tk.Label(title,text=f"OPÇÃO {local_number}  ·  {self.category_label(self.selected_category)}",bg=title_bg,fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="w",padx=3).pack(fill="x")
     tk.Label(title,text=label,bg=title_bg,fg=title_fg,font=("DejaVu Sans",13,"bold"),anchor="w",justify="left",wraplength=1000).pack(fill="x",pady=(3,0))
     view=tk.Frame(self.visual_panel,bg=palette["base"]); view.grid(row=1,column=0,sticky="nsew",padx=0); view.grid_columnconfigure(0,weight=1); view.grid_rowconfigure(0,weight=1); self.task_view=view
     output_bg=self.output_palette["canvas"]
@@ -4902,7 +4973,7 @@ class App:
     if kind=="nav_begin":
       for widget in self.nav_widgets:
         if widget.winfo_exists(): widget.destroy()
-      self.nav_widgets=[]; self.nav_numbers=[]; self.nav_items=[]; self.option_widgets=[]; self.choice_enabled=False; self.choice_generation+=1; self.nav_active=True
+      self.nav_widgets=[]; self.nav_numbers=[]; self.nav_items=[]; self.option_widgets=[]; self.multi_marker_widgets=[]; self.multi_select_mode=False; self.multi_select_values=set(); self.choice_enabled=False; self.choice_generation+=1; self.nav_active=True
       self.output_layout.feed(record); self.output_last_field=None
       return
     if kind=="nav_item":
@@ -4990,6 +5061,8 @@ class App:
         badge=tk.Label(row,text=number_text,bg=badge_bg,fg=badge_fg,font=("DejaVu Sans",9,"bold"),width=4,pady=3); badge.grid(row=0,column=0,sticky="nsw",padx=(2,5))
         content=tk.Label(row,text=" ".join(label_text.splitlines()),bg=bg,fg=item_fg,font=("DejaVu Sans",10,"bold"),anchor="w",justify="left",wraplength=0,padx=2,pady=5); content.grid(row=0,column=1,sticky="ew")
         self._bind_option(row,badge,content,number_text,self.choice_generation,True)
+        self.multi_marker_widgets.append((badge,number_text))
+        self.option_widgets.extend((row,badge,content))
         if self.nav_active: self.nav_widgets.extend((card,row,badge,content))
       return
     self.output_row+=1; bg=self.output_palette.get("row_a" if self.output_row%2 else "row_b","#ffffff" if self.output_row%2 else "#edf3f8")
@@ -5020,21 +5093,27 @@ class App:
     if self.output_canvas.yview()[1]>=0.96: self.output_canvas.after_idle(lambda:self.output_canvas.yview_moveto(1.0) if self.task_window is not None and self.task_window.winfo_exists() else None)
   def _bind_option(self,row,badge,content,value,generation,navigation):
     for widget in (row,badge,content):
-      widget.configure(cursor="hand2"); widget.bind("<Button-1>",lambda e,v=value,g=generation,n=navigation:self.click_output_choice(v,g,n))
+      widget.configure(cursor="hand2"); widget.bind("<Button-1>",lambda e,v=value,g=generation,n=navigation,m=badge:self.click_output_choice(v,g,n,m))
   def append_output(self,text,tag=None):
     if tag:
       field,status={"question":("Pergunta","EM CURSO"),"response":("Resposta","OK"),"error":("Erro","ERRO"),"warning":("Aviso","ALERTA"),"success":("Resultado","OK")}.get(tag,("Saída","—"))
       self.append_record(("campo",field,text.strip(),status)); return
     for line in text.splitlines():
       for record in output_records(line,self.active_task): self.append_record(record)
-  def click_output_choice(self,value,generation,navigation=False):
+  def click_output_choice(self,value,generation,navigation=False,marker=None):
     if generation!=self.choice_generation or not self.choice_enabled or not self.send_button.enabled: return
     if self.nav_numbers and value.isdigit() and value not in self.nav_numbers: return
-    if not navigation and self.pending_prompt and self.pending_prompt.startswith("Arquivos por número"):
-      current=[x for x in self.prompt_var.get().replace(","," ").split() if x.isdigit()]
-      if value in current: current.remove(value)
-      else: current.append(value)
-      self.prompt_var.set(",".join(current)); return
+    if self.multi_select_mode:
+      if not value.isdigit():
+        self.submit_choice(value); return
+      if value in self.multi_select_values: self.multi_select_values.remove(value)
+      else: self.multi_select_values.add(value)
+      ordered=sorted(self.multi_select_values,key=lambda item:int(item))
+      self.prompt_var.set(",".join(ordered))
+      if marker is not None and marker.winfo_exists():
+        selected=value in self.multi_select_values
+        marker.configure(text=("✓ "+value if selected else value),bg=self.output_palette.get("accent","#ff9900") if selected else self.output_palette.get("badge","#d9e9f7"),fg=self.output_palette.get("badge_text","#1d5c91"))
+      return
     self.submit_choice(value)
   def submit_choice(self,value):
     if not self.send_button.enabled: return
@@ -5048,6 +5127,11 @@ class App:
     if prompt.startswith(("Caminho da pasta","Nome ou trecho")): self.nav_numbers=[]
     self.prompt_label.config(text=redact(prompt,self.token),fg=self.theme_color(GOLD,"text"))
     self.pending_prompt=prompt
+    self.multi_select_mode=prompt.startswith("Arquivos por número")
+    if self.multi_select_mode:
+      self.multi_select_values=set(); self.prompt_var.set("")
+      for marker,value in self.multi_marker_widgets:
+        if marker.winfo_exists(): marker.configure(text=value,bg=self.output_palette.get("badge","#d9e9f7"),fg=self.output_palette.get("badge_text","#1d5c91"))
     self.choice_enabled=bool(self.nav_numbers) or any(x in prompt.casefold() for x in ("escolha","selecion","opção","opções"))
     if prompt.startswith(("Caminho da pasta","Nome ou trecho","Pasta pai:","Confirma","Mover o arquivo para a lixeira","Qual a visibilidade")): self.choice_enabled=False
     for widget in self.option_widgets:
@@ -5057,7 +5141,7 @@ class App:
   def submit_input(self):
     if self.input_queue is None or not self.send_button.enabled: return
     value=self.prompt_var.get(); self.prompt_var.set("")
-    self.choice_enabled=False
+    self.choice_enabled=False; self.multi_select_mode=False
     for widget in self.option_widgets:
       if widget.winfo_exists(): widget.configure(cursor="arrow")
     self.prompt_panel.grid_remove()
@@ -5096,7 +5180,7 @@ class App:
         self.open_task_window(); return
       if self.next_task is not None: return
       previous=self.active_task
-      if messagebox.askyesno("Trocar tarefa",f"Menu {previous:02d} ainda está em execução. Interromper e abrir o menu {n:02d}?\n\nAlterações já confirmadas no GitHub não serão desfeitas.",parent=self.root,default="no"):
+      if messagebox.askyesno("Trocar tarefa",f"Menu {self.local_task_number(previous)} ainda está em execução. Interromper e abrir o menu {self.local_task_number(n)}?\n\nAlterações já confirmadas no GitHub não serão desfeitas.",parent=self.root,default="no"):
         if not self.busy:
           self.run_task(n,attachments); return
         self.next_task=(n,attachments)
@@ -5205,7 +5289,7 @@ class App:
     self.prompt_entry.configure(state="disabled"); self.send_button.set_enabled(False); self.send_button.grid_remove()
     color="#56d364" if rc==0 else GOLD if rc==130 else "#ff8b85"
     self.task_status.config(text=status,fg=self.theme_color(color,"text"))
-    self.status.config(text=f"Menu {n:02d}: {status} — clique para ver a saída",fg=self.theme_color("#f2b33d","text"),cursor="hand2")
+    self.status.config(text=f"Menu {self.local_task_number(n)}: {status} — clique para ver a saída",fg=self.theme_color("#f2b33d","text"),cursor="hand2")
     output_canvas=getattr(self,"output_canvas",None)
     if output_canvas is not None and output_canvas.winfo_exists() and not getattr(self,"pending_category",None) and self.next_task is None:
       def reveal_result(canvas=output_canvas,task=n):
