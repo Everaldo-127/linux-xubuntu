@@ -811,7 +811,7 @@ create_repository_main() {
   if ! api POST "/user/repos" "$payload" "$SESSION_DIR/create-repository.json"; then
     printf 'Erro: criação não confirmada (HTTP %s).\n' "${API_LAST_STATUS:-000}"
     case "${API_LAST_STATUS:-000}" in
-      401) printf 'Ação: faça LOGOFF no menu 38 e autentique com um PAT válido.\n';;
+      401) printf 'Ação: abra PREFERÊNCIAS e escolha Trocar usuário GitHub para autenticar novamente.\n';;
       403|404) printf 'Ação: confira o proprietário do recurso e a permissão Administration (write) ou Repository creation (write) do PAT. Para PAT clássico: repo (privado) ou public_repo (público).\n';;
       422) printf 'Ação: confira se o nome já existe ou se a política do GitHub permite a criação.\n';;
       000) printf 'Ação: confira a conexão; verifique a conta antes de repetir.\n';;
@@ -844,7 +844,7 @@ remote_number_pick() {
   done
   nav_choices "${#_pick_choices[@]}"
   while :; do
-    ask _pick_answer "$_pick_title — escolha [1–${#_pick_choices[@]}] | [0] Voltar ao menu:"
+    ask _pick_answer "$_pick_title — clique em uma opção ou informe o número [1–${#_pick_choices[@]}] | [0] Voltar ao menu:"
     [[ -z "$_pick_answer" || "$_pick_answer" == 0 ]] && { printf 'Seleção cancelada.\n'; return 130; }
     if [[ "$_pick_answer" =~ ^[1-9][0-9]{0,8}$ ]] && (( 10#$_pick_answer <= ${#_pick_choices[@]} )); then
       _pick_value=${_pick_choices[10#$_pick_answer-1]}
@@ -856,7 +856,7 @@ remote_number_pick() {
   done
 }
 remote_pick_repository() {
-  local _rp_target="$1" _rp_page=1 _rp_count _rp_item
+  local _rp_target="$1" _rp_first="${2:-}" _rp_page=1 _rp_count _rp_item
   local -a _rp_names=()
   ensure_login || return 1
   printf 'Consultando repositórios da conta: %s\n' "$GITHUB_USER"
@@ -867,6 +867,12 @@ remote_pick_repository() {
     (( _rp_count<100 )) && break
     _rp_page=$((_rp_page+1))
   done
+  if [[ -n "$_rp_first" ]]; then
+    local -a _rp_sorted=("$_rp_first")
+    for _rp_item in "${_rp_names[@]}"; do [[ "$_rp_item" == "$_rp_first" ]] || _rp_sorted+=("$_rp_item"); done
+    _rp_names=("${_rp_sorted[@]}")
+    printf 'Opção 1 = repositório de origem: %s\n' "$_rp_first"
+  fi
   remote_number_pick "$_rp_target" "REPOSITÓRIOS DISPONÍVEIS" "${_rp_names[@]}"
 }
 remote_pick_branch() {
@@ -874,7 +880,7 @@ remote_pick_branch() {
   local -a _rb_names=()
   printf 'Repositório: %s\nBranch principal: %s\n' "$_rb_repo" "$_rb_default"
   if [[ "$_rb_mode" == main ]]; then
-    remote_number_pick "$_rb_target" "BRANCH PRINCIPAL" "$_rb_default"; return $?
+    builtin printf -v "$_rb_target" '%s' "$_rb_default"; return 0
   fi
   while :; do
     api GET "/repos/$GITHUB_USER/$(urlencode "$_rb_repo")/branches?per_page=100&page=$_rb_page" "" "$SESSION_DIR/pick-branches.json" || return 1
@@ -887,6 +893,11 @@ remote_pick_branch() {
     (( _rb_count<100 )) && break
     _rb_page=$((_rb_page+1))
   done
+  if (( ${#_rb_names[@]} == 1 )); then
+    builtin printf -v "$_rb_target" '%s' "${_rb_names[0]}"
+    printf 'Branch (única opção): %s\n' "${_rb_names[0]}"
+    return 0
+  fi
   remote_number_pick "$_rb_target" "BRANCHES DISPONÍVEIS" "${_rb_names[@]}"
 }
 nav_begin() {
@@ -913,6 +924,9 @@ remote_tree_browse() {
     if [[ "$_nav_type" == tree && ( "$_nav_mode" != nonroot || -n "$_nav_current" ) ]]; then
       _nav_actions+=(select); _nav_paths+=("$_nav_current"); _nav_labels+=("Selecionar pasta atual: ${_nav_current:-/}")
     fi
+    if [[ "$_nav_type" == tree && "$_nav_mode" == destination ]]; then
+      _nav_actions+=(create); _nav_paths+=(""); _nav_labels+=("+ Criar nova pasta aqui")
+    fi
     if [[ -n "$_nav_current" && "$_nav_current" != "$_nav_limit" ]]; then
       _nav_actions+=(up); _nav_paths+=(""); _nav_labels+=("↑ Subir para pasta pai (..)")
     fi
@@ -934,9 +948,9 @@ remote_tree_browse() {
     nav_choices "${#_nav_actions[@]}"
     if [[ "$_nav_type" == blob ]]; then _nav_role="ARQUIVO"; else _nav_role="${NAV_ROLE:-PASTA}"; fi
     if [[ "$_nav_type" == tree && "$_nav_mode" != nonroot ]]; then
-      _nav_prompt="${_nav_role} — escolha o número (pasta atual: ${_nav_current:-/}) | ENTER selecionar esta pasta | [0] Voltar ao menu:"
+      _nav_prompt="${_nav_role} — clique em um item; ENTER seleciona a pasta atual (${_nav_current:-/}) | [0] Voltar ao menu:"
     else
-      _nav_prompt="${_nav_role} — escolha o número (pasta atual: ${_nav_current:-/}) | [0] Voltar ao menu:"
+      _nav_prompt="${_nav_role} — clique em um item (pasta atual: ${_nav_current:-/}) | [0] Voltar ao menu:"
     fi
     ask _nav_answer "$_nav_prompt"
     if [[ -z "$_nav_answer" && "$_nav_type" == tree && "$_nav_mode" != nonroot ]]; then
@@ -952,6 +966,13 @@ remote_tree_browse() {
     case "${_nav_actions[_nav_i]}" in
       up) if [[ "$_nav_current" == */* ]]; then _nav_current=${_nav_current%/*}; else _nav_current=""; fi;;
       down) _nav_current=${_nav_paths[_nav_i]};;
+      create)
+        local _nav_new=""
+        ask _nav_new "Pasta pai: ${_nav_current:-/} — nome da nova pasta (0 = voltar):"
+        [[ -n "$_nav_new" && "$_nav_new" != 0 ]] || continue
+        validate_remote_folder "$_nav_new" || { printf 'Caminho inválido.\n'; continue; }
+        _nav_new="${_nav_current:+$_nav_current/}$_nav_new"
+        builtin printf -v "$_nav_target" '%s' "$_nav_new"; printf 'Selecionado: %s\n' "$_nav_new"; return 0;;
       select) builtin printf -v "$_nav_target" '%s' "${_nav_paths[_nav_i]}"; printf 'Selecionado: %s\n' "${_nav_paths[_nav_i]:-/}"; return 0;;
     esac
   done
@@ -967,14 +988,11 @@ remote_pick_tree() {
   NAV_ROLE="PASTA"
   if [[ "$_rt_type" == tree && "$_rt_mode" == destination ]]; then
     NAV_ROLE="PASTA DE DESTINO"
-    printf '\n=== TIPO DE DESTINO ===\n[1] Pasta existente\n[2] Novo caminho\n[0] Voltar ao menu\n'
-    printf 'Tipo de destino — [1] Pasta existente | [2] Novo caminho | [0] Voltar ao menu: '; gui_read _rt_answer
-    case "$_rt_answer" in 1) _rt_mode=existing;; 2) _rt_mode=new;; 0|'') return 130;; *) printf 'Opção inválida.\n'; return 1;; esac
   fi
   if [[ "$_rt_type" == tree && "$_rt_mode" == new ]]; then
     NAV_ROLE="PASTA PAI DA NOVA PASTA"
     remote_tree_browse _rt_parent tree existing || return $?
-    ask _rt_new "Pasta pai: ${_rt_parent:-/} — informe o nome ou caminho relativo da nova pasta:"
+    ask _rt_new "Pasta pai: ${_rt_parent:-/} — informe somente o nome da nova pasta:"
     [[ -n "$_rt_new" ]] || return 130
     validate_remote_folder "$_rt_new" || { printf 'Caminho inválido.\n'; return 1; }
     builtin printf -v "$_rt_target" '%s' "${_rt_parent:+$_rt_parent/}$_rt_new"
@@ -1151,8 +1169,7 @@ delete_remote_file() {
   sha=$(jq -er 'select(.type=="file")|.sha|select(type=="string" and length>0)' "$SESSION_DIR/delete-file-check.json") || { printf 'Erro: SHA do arquivo indisponível.\n'; return 1; }
   jq -e --arg p "$path" --arg sha "$sha" 'any(.tree[];.path==$p and .sha==$sha)' "$SESSION_DIR/pick-tree.json" >/dev/null || { printf 'Erro: arquivo alterado após a seleção. Repita a consulta.\n'; return 1; }
   printf 'Repositório: %s\nBranch: %s\nArquivo: %s\n' "$repo" "$branch" "$path"
-  ask message 'Mensagem do commit de exclusão (ENTER = mensagem automática):'
-  message=${message:-Exclusão de $path via GIT-MENU Desktop}
+  message="Exclusão de $path via GIT-MENU Desktop"
   confirm_deletion || return $?
   payload=$(jq -n --arg message "$message" --arg sha "$sha" --arg branch "$branch" '{message:$message,sha:$sha,branch:$branch}') || return 1
   api DELETE "/repos/$GITHUB_USER/$repo_encoded/contents/$encoded_path" "$payload" "$SESSION_DIR/delete-file-result.json" || return 1
@@ -1215,14 +1232,7 @@ create_remote_folder() {
     *) printf 'Erro ao consultar branch (HTTP %s).\n' "$_cf_status"; jq -r '.message // empty' "$SESSION_DIR/create-branch-check.json" 2>/dev/null; return 1;;
   esac
   if (( !_cf_empty )); then
-    printf 'Onde criar a pasta?\n[1] Na raiz do repositório\n[2] Dentro de uma pasta existente\n'
-    ask _cf_location 'Escolha [1] Raiz | [2] Dentro de pasta existente:'
-    case "$_cf_location" in
-      1) :;;
-      2) remote_pick_tree _cf_parent "$SELECTED_REPO" "$_cf_branch" tree nonroot || return $?;;
-      0|'') return 130;;
-      *) printf 'Escolha 1 ou 2.\n'; return 1;;
-    esac
+    remote_pick_tree _cf_parent "$SELECTED_REPO" "$_cf_branch" tree existing || return $?
   else
     printf 'A primeira pasta será criada na raiz do repositório.\n'
   fi
@@ -1302,7 +1312,7 @@ create_secondary_branch() {
   repo_encoded=$(urlencode "$SELECTED_REPO") || return 1
   branch_encoded=$(urlencode "$branch_name") || return 1
   api GET "/repos/$GITHUB_USER/$repo_encoded/branches?per_page=1" "" "$SESSION_DIR/new-branch-existing-list.json" || return 1
-  jq -e 'type=="array" and length>0' "$SESSION_DIR/new-branch-existing-list.json" >/dev/null || { printf 'Erro: repositório vazio. Inicialize a MAIN pela opção 3 da guia CRIAR antes de criar uma branch.\n'; return 1; }
+  jq -e 'type=="array" and length>0' "$SESSION_DIR/new-branch-existing-list.json" >/dev/null || { printf 'Erro: o repositório ainda não tem uma branch principal inicializada. Crie primeiro um arquivo na MAIN e depois tente criar a branch secundária.\n'; return 1; }
   status=$(github_curl -sS -o "$SESSION_DIR/new-branch-existing.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $API_VERSION" "$API_URL/repos/$GITHUB_USER/$repo_encoded/branches/$branch_encoded") || return 1
   case "$status" in 404) :;; 200) printf 'Erro: branch já existe.\n'; return 1;; *) printf 'Erro ao verificar branch (HTTP %s).\n' "$status"; jq -r '.message // empty' "$SESSION_DIR/new-branch-existing.json" 2>/dev/null; return 1;; esac
   api GET "/repos/$GITHUB_USER/$repo_encoded/branches/$(urlencode "$DEFAULT_BRANCH")" "" "$SESSION_DIR/new-branch-base.json" || return 1
@@ -1426,9 +1436,8 @@ rename_secondary_branch() {
   printf 'BRANCH atual: %s\n' "$old_branch"
   printf 'Novo nome   : %s\n' "$new_branch"
   printf 'A operação criará a nova referência e depois excluirá a antiga.\n'
-  printf 'Digite RENOMEAR para confirmar: '
-  gui_read confirm
-  [ "$confirm" = RENOMEAR ] || {
+  ask confirm 'Confirma a renomeação da branch? [1] Renomear | [0] Cancelar:'
+  [[ "$confirm" == 1 || "$confirm" == RENOMEAR ]] || {
     printf 'Operação cancelada.\n'
     return 0
   }
@@ -1545,9 +1554,8 @@ rename_folder_secondary_branch() {
   printf 'Arquivos que serão movidos:\n'
   jq -r --arg prefix "$old_prefix" '.tree[]? | select(.type == "blob" and (.path | startswith($prefix))) | .path' \
     "$SESSION_DIR/rename-folder-tree.json"
-  printf '\nDigite RENOMEAR para confirmar: '
-  gui_read confirm
-  [ "$confirm" = RENOMEAR ] || {
+  ask confirm 'Confirma a renomeação da pasta e dos arquivos listados? [1] Renomear | [0] Cancelar:'
+  [[ "$confirm" == 1 || "$confirm" == RENOMEAR ]] || {
     printf 'Operação cancelada.\n'
     return 0
   }
@@ -1695,6 +1703,10 @@ select_attachment_paths() {
   local mode="$1" chosen_folder dir selected normalized index item
   local -a indexes=() paths=()
   dir="$(get_local_base_dir)" || return 1
+  printf '\n=== ORIGEM LOCAL ===\n'
+  printf 'Selecione a pasta que contém os arquivos.\n'
+  select_local_directory "$dir" chosen_folder || return $?
+  dir="$chosen_folder"
   while :; do
     if [[ "$mode" == single || "$mode" == multi ]]; then
       local_recursive_file_list "$dir" || return 1
@@ -1702,15 +1714,15 @@ select_attachment_paths() {
       local_nav_list "$dir" "$mode" || return 1
     fi
     case "$mode" in
-      single) printf 'Escolha [1–%d] | [0] Voltar ao menu: ' "${#LOCAL_FILES[@]}";;
-      multi) printf 'Arquivos por número (vírgulas) ou pasta | P: caminho | 0: voltar: ';;
-      all) printf '[A] Todos os arquivos desta pasta | número da pasta | P: caminho | 0: voltar: ';;
+      single) printf 'Origem local — clique em um arquivo da pasta atual; a lista também permite trocar de pasta ou cancelar: ';;
+      multi) printf 'Origem local — clique nos arquivos para marcar/desmarcar; CONTINUAR confirma a seleção: ';;
+      all) printf 'Origem local — clique em “Todos os arquivos” ou em uma subpasta: ';;
     esac
     gui_read selected
     [[ -z "$selected" || "$selected" == 0 ]] && return 130
     local_nav_move "$selected" dir && continue
     paths=()
-    if [[ "$mode" == all && "$selected" =~ ^[Aa]$ ]]; then
+    if [[ "$mode" == all && "$selected" == 1 ]]; then
       for item in "${LOCAL_FILES[@]}"; do paths+=("$dir/$item"); done
     elif [[ "$mode" != all ]]; then
       normalized=${selected//,/ }
@@ -1728,12 +1740,14 @@ select_attachment_paths() {
     printf 'Seleção inválida.\n'
   done
   GITHUB_ATTACHMENTS_JSON="$(builtin printf '%s\0' "${paths[@]}" | python3 -c 'import sys,json; print(json.dumps([x.decode("utf-8") for x in sys.stdin.buffer.read().split(b"\0") if x],ensure_ascii=False))')" || return 1
-  printf 'Arquivos selecionados: %d\nPasta de origem: %s\n' "${#paths[@]}" "$dir"
+  GITHUB_ATTACHMENTS_BASE_DIR="$dir"
+  printf '\n=== ORIGEM SELECIONADA ===\nPasta: %s\nArquivos: %d\n' "$dir" "${#paths[@]}"
+  for item in "${paths[@]}"; do printf '  %s\n' "${item#"$dir"/}"; done
 }
 transfer_all_files() {
   local transfer_mode
   printf '\n=== ENVIAR / MOVER TODOS OS ARQUIVOS ===\n[1] Enviar todos os arquivos de uma pasta local (sem excluir a origem)\n[2] Mover arquivos de uma pasta remota entre branches/repositórios\n[0] Voltar ao menu\n'
-  printf 'Modo — [1] Enviar da pasta local | [2] Mover entre branches/repositórios | [0] Voltar ao menu: '; gui_read transfer_mode
+  ask transfer_mode 'O que deseja fazer? [1] Enviar arquivos de uma pasta local | [2] Mover arquivos remotos | [0] Voltar ao menu:'
   case "$transfer_mode" in
     1) select_attachment_paths all || return $?; upload_selected_attachments;;
     2) move_all_branch_flexible;;
@@ -1746,12 +1760,14 @@ upload_selected_attachments() {
     select_attachment_paths multi || return $?
   fi
   local attachments_json="${GITHUB_ATTACHMENTS_JSON:-[]}"
-  local count index file remote_path encoded_repo encoded_path sha http_code answer failed=0 sent=0 skipped=0
-  local branch dest_folder
+  local count index file relative_path remote_path encoded_repo encoded_path sha http_code answer failed=0 sent=0 skipped=0 source_root
+  local branch dest_folder overwrite_all=""
   ensure_login || return 1
   command -v base64 >/dev/null 2>&1 || { printf 'Erro: base64 nao esta disponivel.\n'; return 1; }
   count=$(jq -e 'if type=="array" and all(.[]; type=="string" and length>0 and (explode|all(.>=32 and .!=127))) then length else error("Lista inválida") end' <<< "$attachments_json" 2>/dev/null) || { printf 'Lista de anexos invalida.\n'; return 1; }
   (( count > 0 )) || { printf 'Nenhum arquivo foi selecionado.\n'; return 1; }
+  source_root=${GITHUB_ATTACHMENTS_BASE_DIR:-$(get_local_base_dir)}
+  source_root=$(cd -- "$source_root" 2>/dev/null && pwd -P) || { printf 'Pasta local de origem inacessível.\n'; return 1; }
   printf '\n=== ENVIAR %s ARQUIVO(S) ANEXO(S) AO GITHUB ===\n' "$count"
   select_repository || return $?
   remote_pick_branch branch "$SELECTED_REPO" "$DEFAULT_BRANCH" "all" || return $?
@@ -1765,9 +1781,22 @@ upload_selected_attachments() {
   if [ -n "$dest_folder" ]; then
     validate_remote_folder "$dest_folder" || { printf 'Pasta de destino invalida.\n'; return 1; }
   fi
-  printf "Repositório: %s\nBranch: %s\nPasta de destino: %s\nArquivos selecionados: %s\n" "$SELECTED_REPO" "$branch" "${dest_folder:-/}" "$count"
-  printf "Confirma o envio dos arquivos? (s/n): "; gui_read answer
-  case "$answer" in s|S|sim|SIM) ;; *) printf "Operação cancelada.\n"; return 130;; esac
+  printf "\n=== DESTINO SELECIONADO ===\nRepositório: %s\nBranch: %s\nPasta: %s\nArquivos: %s\n" "$SELECTED_REPO" "$branch" "${dest_folder:-/}" "$count"
+  for ((index=0; index<count; index++)); do
+    file=$(jq -er ".[$index] | strings | select(length>0)" <<< "$attachments_json") || return 1
+    if [[ "$source_root" == / ]]; then
+      [[ "$file" == /* ]] || { printf 'Arquivo fora da pasta de origem: %s\n' "$file"; return 1; }
+      relative_path=${file#/}
+    else
+      [[ "$file" == "$source_root/"* ]] || { printf 'Arquivo fora da pasta de origem: %s\n' "$file"; return 1; }
+      relative_path=${file#"$source_root"/}
+    fi
+    validate_remote_folder "$relative_path" || { printf 'Caminho de arquivo local inválido: %s\n' "$relative_path"; return 1; }
+    if [[ -n "$dest_folder" ]]; then remote_path="$dest_folder/$relative_path"; else remote_path="$relative_path"; fi
+    printf '  %s  →  %s/%s/%s\n' "$relative_path" "$SELECTED_REPO" "$branch" "$remote_path"
+  done
+  ask answer 'Confirma o envio de todos os arquivos listados? [1] Enviar | [0] Cancelar:'
+  case "$answer" in 1|s|S|sim|SIM) ;; *) printf 'Operação cancelada.\n'; return 130;; esac
   encoded_repo=$(urlencode "$SELECTED_REPO") || return 1
   for ((index=0; index<count; index++)); do
     file=$(jq -r ".[$index]" <<< "$attachments_json") || { failed=$((failed+1)); continue; }
@@ -1776,11 +1805,14 @@ upload_selected_attachments() {
 ' "$file"; failed=$((failed+1)); continue
     fi
     if (( $(wc -c < "$file") > 104857600 )); then printf "[FALHA] Arquivo acima de 100 MB: %s\n" "$file"; failed=$((failed+1)); continue; fi
-    if [ -n "$dest_folder" ]; then
-      remote_path="$dest_folder/$(basename -- "$file")"
+    if [[ "$source_root" == / ]]; then
+      [[ "$file" == /* ]] || { printf '[FALHA] Arquivo fora da pasta de origem: %s\n' "$file"; failed=$((failed+1)); continue; }
+      relative_path=${file#/}
     else
-      remote_path="$(basename -- "$file")"
+      [[ "$file" == "$source_root/"* ]] || { printf '[FALHA] Arquivo fora da pasta de origem: %s\n' "$file"; failed=$((failed+1)); continue; }
+      relative_path=${file#"$source_root"/}
     fi
+    if [ -n "$dest_folder" ]; then remote_path="$dest_folder/$relative_path"; else remote_path="$relative_path"; fi
     encoded_path=$(urlencode_path "$remote_path") || { failed=$((failed+1)); continue; }
     if ! base64 < "$file" | tr -d '\r\n' > "$SESSION_DIR/upload-content.b64"; then
       printf '[FALHA] Nao foi possivel ler/codificar: %s\n' "$file"; failed=$((failed+1)); continue
@@ -1793,9 +1825,12 @@ upload_selected_attachments() {
       *) printf '[FALHA] Consulta de %s (HTTP %s).\n' "$remote_path" "$http_code"; failed=$((failed+1)); continue;;
     esac
     if [[ -n "$sha" ]]; then
-      printf 'O arquivo remoto %s ja existe na branch %s. Atualizar? (s/n): ' "$remote_path" "$branch"
-      gui_read answer
-      case "$answer" in s|S|sim|SIM) ;; *) printf '[IGNORADO] %s\n' "$remote_path"; skipped=$((skipped+1)); continue;; esac
+      if [[ -n "$overwrite_all" ]]; then answer=$overwrite_all
+      else
+        ask answer "$remote_path já existe na branch $branch. [1] Atualizar este | [2] Atualizar todos | [3] Manter todos | [0] Manter este:"
+        case "$answer" in 2) overwrite_all=1; answer=1;; 3) overwrite_all=0; answer=0;; esac
+      fi
+      case "$answer" in 1|s|S|sim|SIM) ;; *) printf '[IGNORADO] %s\n' "$remote_path"; skipped=$((skipped+1)); continue;; esac
     fi
     if ! jq -n --arg message "Envio de $remote_path via GIT-MENU Desktop" --rawfile content "$SESSION_DIR/upload-content.b64" --arg branch "$branch" --arg sha "$sha" '{message:$message,content:($content|gsub("[\\r\\n]";"")),branch:$branch} + (if $sha != "" then {sha:$sha} else {} end)' > "$SESSION_DIR/upload-payload.json"; then
       printf '[FALHA] Preparacao do envio: %s\n' "$remote_path"; failed=$((failed+1)); continue
@@ -1883,7 +1918,8 @@ local_recursive_file_list() {
   for ((_lr_index=0;_lr_index<${#LOCAL_FILES[@]};_lr_index++)); do
     nav_item "$((_lr_index+1))" "${LOCAL_FILES[_lr_index]}"
   done
-  nav_item P 'Informar outra pasta local'
+  LOCAL_NAV_CUSTOM=$((${#LOCAL_FILES[@]}+1)); LOCAL_NAV_TEXT=''
+  nav_item "$LOCAL_NAV_CUSTOM" 'Informar outra pasta local'
   nav_item 0 'Voltar ao menu'
   builtin printf 'Arquivos disponíveis (inclui subpastas):\n'
   if [[ "${GUI_EMBEDDED:-0}" != 1 ]]; then
@@ -1891,8 +1927,10 @@ local_recursive_file_list() {
       builtin printf '[%d] %s\n' "$((_lr_index+1))" "${LOCAL_FILES[_lr_index]}"
     done
   fi
-  builtin printf '[P] Informar outra pasta local  |  [0] Voltar ao menu\n'
-  nav_choices "${#LOCAL_FILES[@]}"
+  if [[ "${GUI_EMBEDDED:-0}" != 1 ]]; then
+    builtin printf '[%d] Informar outra pasta local\n[0] Voltar ao menu\n' "$LOCAL_NAV_CUSTOM"
+  fi
+  nav_choices "$LOCAL_NAV_CUSTOM"
 }
 local_nav_list() {
   local _ln_dir="$1" _ln_mode="${2:-single}" _ln_item _ln_index
@@ -1902,8 +1940,8 @@ local_nav_list() {
   LOCAL_NAV_PATHS=(); LOCAL_NAV_LABELS=()
   LOCAL_NAV_OFFSET=${#LOCAL_FILES[@]}
   if [[ "$_ln_mode" == directory ]]; then LOCAL_NAV_OFFSET=1
-  elif [[ "$_ln_mode" == all ]]; then LOCAL_NAV_OFFSET=0; fi
-  if [[ "$_ln_mode" == single && "${GUI_EMBEDDED:-0}" == 1 ]]; then
+  elif [[ "$_ln_mode" == all ]]; then LOCAL_NAV_OFFSET=1; fi
+  if [[ ( "$_ln_mode" == single || "$_ln_mode" == search ) && "${GUI_EMBEDDED:-0}" == 1 ]]; then
     for ((_ln_index=0;_ln_index<${#LOCAL_FILES[@]};_ln_index++)); do
       nav_item "$((_ln_index+1))" "${LOCAL_FILES[_ln_index]}"
     done
@@ -1916,21 +1954,26 @@ local_nav_list() {
     LOCAL_NAV_PATHS+=("$_ln_item"); LOCAL_NAV_LABELS+=("↓ ${_ln_item##*/}/")
   done < <(find -P "$_ln_dir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null | sort -z)
   printf '\n=== NAVEGAÇÃO DE PASTAS LOCAIS ===\n'
-  if [[ "$_ln_mode" == directory ]]; then nav_item 1 'Selecionar pasta atual'; elif [[ "$_ln_mode" == all ]]; then nav_item A 'Todos os arquivos'; fi
+  if [[ "$_ln_mode" == directory ]]; then nav_item 1 'Selecionar pasta atual'; elif [[ "$_ln_mode" == all ]]; then nav_item 1 'Todos os arquivos'; fi
   for ((_ln_index=0;_ln_index<${#LOCAL_NAV_PATHS[@]};_ln_index++)); do nav_item "$((LOCAL_NAV_OFFSET+_ln_index+1))" "${LOCAL_NAV_LABELS[_ln_index]}"; done
-  nav_item P 'Informar caminho'; nav_item 0 'Voltar ao menu'
+  local _ln_last=$((LOCAL_NAV_OFFSET+${#LOCAL_NAV_PATHS[@]}))
+  LOCAL_NAV_TEXT=''
+  if [[ "$_ln_mode" == search ]]; then _ln_last=$((_ln_last+1)); LOCAL_NAV_TEXT=$_ln_last; nav_item "$LOCAL_NAV_TEXT" 'Pesquisar por texto'; fi
+  _ln_last=$((_ln_last+1)); LOCAL_NAV_CUSTOM=$_ln_last
+  nav_item "$LOCAL_NAV_CUSTOM" 'Informar caminho'; nav_item 0 'Voltar ao menu'
   builtin printf 'Opções de navegação: '
   if [[ "$_ln_mode" == directory ]]; then builtin printf '[1] Selecionar pasta atual  |  '
-  elif [[ "$_ln_mode" == all ]]; then builtin printf '[A] Todos os arquivos  |  '; fi
+  elif [[ "$_ln_mode" == all ]]; then builtin printf '[1] Todos os arquivos  |  '; fi
   for ((_ln_index=0;_ln_index<${#LOCAL_NAV_PATHS[@]};_ln_index++)); do
     builtin printf '[%d] %s  |  ' "$((LOCAL_NAV_OFFSET+_ln_index+1))" "${LOCAL_NAV_LABELS[_ln_index]}"
   done
-  builtin printf '[P] Informar caminho  |  [0] Voltar ao menu\n'
-  nav_choices "$((LOCAL_NAV_OFFSET+${#LOCAL_NAV_PATHS[@]}))"
+  [[ -z "$LOCAL_NAV_TEXT" ]] || builtin printf '[%d] Pesquisar por texto  |  ' "$LOCAL_NAV_TEXT"
+  builtin printf '[%d] Informar caminho  |  [0] Voltar ao menu\n' "$LOCAL_NAV_CUSTOM"
+  nav_choices "$_ln_last"
 }
 local_nav_move() {
   local _lm_answer="$1" _lm_target="$2" _lm_idx _lm_dir _lm_path
-  if [[ "$_lm_answer" == p || "$_lm_answer" == P ]]; then
+  if [[ "$_lm_answer" == "${LOCAL_NAV_CUSTOM:-}" ]]; then
     printf 'Caminho da pasta (ENTER = manter atual): '; gui_read _lm_path
     [[ -n "$_lm_path" ]] || return 0
     case "$_lm_path" in
@@ -1953,19 +1996,16 @@ local_nav_move() {
   return 0
 }
 select_local_name() {
-  local _sl_dir="$1" _sl_target="$2" _sl_dir_target="$3" _sl_selected _sl_relative _sl_parent _sl_name
+  local _sl_dir="$1" _sl_target="$2" _sl_dir_target="$3" _sl_selected _sl_name
   while :; do
-    local_recursive_file_list "$_sl_dir" || return 1
-    ask _sl_selected "Escolha o ARQUIVO pelo número (a lista inclui subpastas) | P: pasta | 0: voltar:"
+    local_nav_list "$_sl_dir" single || return 1
+    ask _sl_selected "Origem local — clique em um arquivo ou subpasta; use as opções da lista para informar caminho ou cancelar:"
     [[ -z "$_sl_selected" || "$_sl_selected" == 0 ]] && return 130
     if local_number_valid "$_sl_selected"; then
-      _sl_relative="${LOCAL_FILES[10#$_sl_selected-1]}"
-      _sl_name="${_sl_relative##*/}"
-      _sl_parent="${_sl_relative%/*}"
-      if [[ "$_sl_parent" == "$_sl_relative" ]]; then _sl_parent="$_sl_dir"; else _sl_parent="$_sl_dir/$_sl_parent"; fi
+      _sl_name="${LOCAL_FILES[10#$_sl_selected-1]}"
       builtin printf -v "$_sl_target" '%s' "$_sl_name"
-      builtin printf -v "$_sl_dir_target" '%s' "$_sl_parent"
-      printf 'Arquivo selecionado: %s/%s\n' "${_sl_parent%/}" "$_sl_name"
+      builtin printf -v "$_sl_dir_target" '%s' "$_sl_dir"
+      printf 'Arquivo selecionado: %s/%s\n' "${_sl_dir%/}" "$_sl_name"
       return 0
     fi
     local_nav_move "$_sl_selected" _sl_dir && continue
@@ -1976,7 +2016,7 @@ select_local_directory() {
   local _sd_dir="$1" _sd_target="$2" _sd_selected
   while :; do
     local_nav_list "$_sd_dir" directory || return 1
-    ask _sd_selected "Escolha a PASTA local — [1] Selecionar pasta atual | P: caminho | 0: voltar:"
+    ask _sd_selected "Pasta local — clique em uma subpasta ou em Selecionar pasta atual; use a lista para informar caminho ou cancelar:"
     [[ -z "$_sd_selected" || "$_sd_selected" == 0 ]] && return 130
     if [[ "$_sd_selected" == 1 ]]; then
       builtin printf -v "$_sd_target" '%s' "$_sd_dir"
@@ -2016,13 +2056,10 @@ search_file() {
   local search_dir search_choice
   search_dir="$(get_local_base_dir)" || return 1
   while :; do
-    local_recursive_file_list "$search_dir" || return 1
-    printf 'Escolha arquivo ou pasta pelo número | M: termo | P: caminho | 0: voltar: '
-    gui_read search_choice
-    case "$search_choice" in
-      0|'') return 130;;
-      m|M) printf 'Nome ou trecho do nome do arquivo: '; gui_read search_term; break;;
-    esac
+    local_nav_list "$search_dir" search || return 1
+    ask search_choice "Pesquisa remota — clique em um arquivo ou pasta, ou: [$LOCAL_NAV_TEXT] Pesquisar por texto | [0] Voltar:"
+    [[ -z "$search_choice" || "$search_choice" == 0 ]] && return 130
+    if [[ "$search_choice" == "$LOCAL_NAV_TEXT" ]]; then printf 'Nome ou trecho do nome do arquivo: '; gui_read search_term; break; fi
     if local_number_valid "$search_choice"; then search_term="${LOCAL_FILES[10#$search_choice-1]}"; break; fi
     local_nav_move "$search_choice" search_dir && continue
     printf 'Opção inválida.\n'
@@ -2118,7 +2155,7 @@ clone_third_party_repository() {
 
 confirm_deletion() {
   local _cd_answer
-  ask _cd_answer "Confirma a exclusão? [1] Excluir | [0] Cancelar (ou DELETAR):"
+  ask _cd_answer "Confirma a exclusão? [1] Excluir | [0] Cancelar:"
   case "$_cd_answer" in 1|DELETAR|deletar|s|S|sim|SIM) return 0;; *) printf 'Operação cancelada.\n'; return 130;; esac
 }
 delete_repository() {
@@ -2297,31 +2334,11 @@ move_remote_files() {
     printf 'Seleção inválida. Use números da lista separados por vírgula.\n'
   done
   printf '\n=== DESTINO NO GITHUB ===\n'
-  printf '[1] Repositório de destino (depois selecione a branch)\n[2] Branch no repositório de origem\n'
-  while :; do
-    ask answer 'Destino — [1] Repositório | [2] Branch da origem | [0] Cancelar:'
-    case "$answer" in
-      1|r|R)
-        remote_pick_repository destination_repo || return $?
-        valid_name "$destination_repo" || { printf 'Repositório de destino inválido.\n'; return 1; }
-        destination_repo_encoded=$(urlencode "$destination_repo") || return 1
-        api GET "/repos/$GITHUB_USER/$destination_repo_encoded" "" "$SESSION_DIR/move-destination-repo.json" || return 1
-        destination_default=$(jq -er '.default_branch | strings | select(length>0)' "$SESSION_DIR/move-destination-repo.json") || { printf 'Branch principal do destino indisponível.\n'; return 1; }
-        remote_pick_branch destination_branch "$destination_repo" "$destination_default" all || return $?
-        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
-        break
-        ;;
-      2|b|B)
-        destination_repo="$source_repo"
-        destination_repo_encoded="$source_repo_encoded"
-        remote_pick_branch destination_branch "$source_repo" "$source_default" all || return $?
-        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
-        break
-        ;;
-      0|'') return 130;;
-      *) printf 'Escolha 1, 2 ou 0.\n';;
-    esac
-  done
+  remote_pick_repository destination_repo "$source_repo" || return $?
+  destination_repo_encoded=$(urlencode "$destination_repo") || return 1
+  api GET "/repos/$GITHUB_USER/$destination_repo_encoded" "" "$SESSION_DIR/move-destination-repo.json" || return 1
+  destination_default=$(jq -er '.default_branch | strings | select(length>0)' "$SESSION_DIR/move-destination-repo.json") || { printf 'Branch principal do destino indisponível.\n'; return 1; }
+  remote_pick_branch destination_branch "$destination_repo" "$destination_default" all || return $?
   api GET "/repos/$GITHUB_USER/$destination_repo_encoded/branches/$(urlencode "$destination_branch")" "" "$SESSION_DIR/move-destination-branch.json" || return 1
   printf 'Repositório de destino: %s\nBranch de destino: %s\n' "$destination_repo" "$destination_branch"
   printf '\nSelecione a pasta remota de destino; pressione ENTER na raiz para mover para a raiz do repositório.\n'
@@ -2434,31 +2451,11 @@ move_all_files_bulk() {
   fi
   printf 'Pasta de origem: %s\n' "${source_folder:-/}"
   printf '\n=== DESTINO NO GITHUB ===\n'
-  printf '[1] Escolher repositório de destino e branch\n[2] Escolher branch no repositório de origem\n'
-  while :; do
-    ask choice 'Destino — [1] Repositório | [2] Branch da origem | [0] Cancelar:'
-    case "$choice" in
-      1|r|R)
-        remote_pick_repository destination_repo || return $?
-        valid_name "$destination_repo" || { printf 'Repositório de destino inválido.\n'; return 1; }
-        destination_repo_encoded=$(urlencode "$destination_repo") || return 1
-        api GET "/repos/$GITHUB_USER/$destination_repo_encoded" "" "$SESSION_DIR/bulk-destination-repo.json" || return 1
-        destination_default=$(jq -er '.default_branch | strings | select(length>0)' "$SESSION_DIR/bulk-destination-repo.json") || { printf 'Branch principal do destino indisponível.\n'; return 1; }
-        remote_pick_branch destination_branch "$destination_repo" "$destination_default" all || return $?
-        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
-        break
-        ;;
-      2|b|B)
-        destination_repo="$repo"
-        destination_repo_encoded="$repo_encoded"
-        remote_pick_branch destination_branch "$repo" "$DEFAULT_BRANCH" all || return $?
-        [[ -n "$destination_branch" ]] || { printf 'Selecione uma branch de destino.\n'; return 1; }
-        break
-        ;;
-      0|'') return 130 ;;
-      *) printf 'Escolha 1, 2 ou 0.\n' ;;
-    esac
-  done
+  remote_pick_repository destination_repo "$repo" || return $?
+  destination_repo_encoded=$(urlencode "$destination_repo") || return 1
+  api GET "/repos/$GITHUB_USER/$destination_repo_encoded" "" "$SESSION_DIR/bulk-destination-repo.json" || return 1
+  destination_default=$(jq -er '.default_branch | strings | select(length>0)' "$SESSION_DIR/bulk-destination-repo.json") || { printf 'Branch principal do destino indisponível.\n'; return 1; }
+  remote_pick_branch destination_branch "$destination_repo" "$destination_default" all || return $?
   api GET "/repos/$GITHUB_USER/$destination_repo_encoded/branches/$(urlencode "$destination_branch")" "" "$SESSION_DIR/bulk-destination-branch.json" || return 1
   printf 'Repositório de destino: %s\nBranch de destino: %s\n' "$destination_repo" "$destination_branch"
   printf '\nSelecione a pasta remota de destino; pressione ENTER na raiz para mover para a raiz do repositório.\n'
@@ -2586,9 +2583,8 @@ upload_local_file_to_github() {
   fi
   printf '\nLocal   : %s\n' "$local_path"
   printf 'Destino : %s / %s / %s\n' "$dest_repo" "$dest_branch" "$remote_path"
-  printf 'Confirma o envio? (s/n): '
-  gui_read answer
-  case "$answer" in s|S|sim|SIM) ;; *) printf 'Operação cancelada.\n'; return 130 ;; esac
+  ask answer 'Confirma o envio do arquivo selecionado? [1] Enviar | [0] Cancelar:'
+  case "$answer" in 1|s|S|sim|SIM) ;; *) printf 'Operação cancelada.\n'; return 130 ;; esac
   if ! base64 < "$local_path" | tr -d '\r\n' > "$SESSION_DIR/upload-content.b64"; then
     printf 'Erro ao codificar o arquivo.\n'; return 1
   fi
@@ -2601,9 +2597,8 @@ upload_local_file_to_github() {
   case "$http_code" in
     200)
       sha=$(jq -r 'if .type=="file" then .sha // empty else empty end' "$SESSION_DIR/content.json")
-      printf 'O arquivo remoto já existe. Atualizar? (s/n): '
-      gui_read answer
-      case "$answer" in s|S|sim|SIM) ;; *) printf 'Remoto mantido. Envio cancelado.\n'; return 130 ;; esac
+      ask answer 'O arquivo remoto já existe. [1] Atualizar | [0] Manter e cancelar:'
+      case "$answer" in 1|s|S|sim|SIM) ;; *) printf 'Remoto mantido. Envio cancelado.\n'; return 130 ;; esac
       [ -n "$sha" ] || { printf 'SHA remoto indisponível.\n'; return 1; }
       ;;
     404) ;;
@@ -2661,42 +2656,10 @@ move_all_branch_flexible() {
   if [ -n "$src_folder" ]; then
     validate_remote_folder "$src_folder" || { printf 'Pasta de origem inválida.\n'; return 1; }
   fi
-  printf '\nTipo de DESTINO:\n'
-  printf '  R = outro REPOSITÓRIO (e pasta)\n'
-  printf '  B = BRANCH secundária (mesmo ou outro fluxo de pasta)\n'
-  printf 'Tipo de destino — [R] Outro repositório | [B] Branch secundária | [0] Cancelar: '
-  gui_read dest_mode
-  case "$dest_mode" in
-    r|R|repo|REPOSITORIO|repositório|REPOSITÓRIO)
-      dest_mode=repo
-      remote_pick_repository dest_repo || return $?
-      valid_name "$dest_repo" || { printf 'Nome de repositório de destino inválido.\n'; return 1; }
-      dest_repo_enc=$(urlencode "$dest_repo") || return 1
-      if ! api GET "/repos/$GITHUB_USER/$dest_repo_enc" "" "$SESSION_DIR/flex-dest-repo.json"; then return 1; fi
-      remote_pick_branch dest_branch "$dest_repo" "$(jq -r '.default_branch // "main"' "$SESSION_DIR/flex-dest-repo.json")" all || return $?
-      ;;
-    0|'') return 130 ;;
-    b|B|branch|BRANCH)
-      dest_mode=branch
-      dest_repo="$src_repo"
-      dest_repo_enc="$src_repo_enc"
-      remote_pick_branch dest_branch "$dest_repo" "$(jq -r '.default_branch // "main"' "$SESSION_DIR/flex-src-repo.json")" "secondary" || return $?
-      [ -n "$dest_branch" ] || { printf 'Branch de destino não informada.\n'; return 1; }
-      local src_default
-      src_default=$(jq -r '.default_branch // "main"' "$SESSION_DIR/flex-src-repo.json")
-      if [ "$dest_branch" = "$src_default" ]; then
-        printf 'Informe uma BRANCH secundária, não a MAIN (%s).\n' "$src_default"
-        return 1
-      fi
-      if ! api GET "/repos/$GITHUB_USER/$dest_repo_enc/branches/$(urlencode "$dest_branch")" "" "$SESSION_DIR/flex-dest-branch.json"; then
-        printf 'Branch secundária de destino não encontrada.\n'; return 1
-      fi
-      ;;
-    *)
-      printf 'Opção de destino inválida. Use R ou B.\n'
-      return 1
-      ;;
-  esac
+  remote_pick_repository dest_repo "$src_repo" || return $?
+  dest_repo_enc=$(urlencode "$dest_repo") || return 1
+  api GET "/repos/$GITHUB_USER/$dest_repo_enc" "" "$SESSION_DIR/flex-dest-repo.json" || return 1
+  remote_pick_branch dest_branch "$dest_repo" "$(jq -r '.default_branch // "main"' "$SESSION_DIR/flex-dest-repo.json")" all || return $?
   remote_pick_tree dest_folder "$dest_repo" "$dest_branch" tree destination || return $?
   dest_folder=${dest_folder#/}; dest_folder=${dest_folder%/}
   if [ -n "$dest_folder" ]; then
@@ -2750,9 +2713,8 @@ move_all_branch_flexible() {
   printf 'Arquivos: %s\n' "$total"
   printf '\nPrévia:\n'
   for ((i=0; i<total; i++)); do printf '  %s  ->  %s\n' "${paths[$i]}" "${destinations[$i]}"; done
-  printf '\nConfirma MOVER TODOS os arquivos listados? (s/n): '
-  gui_read answer
-  case "$answer" in s|S|sim|SIM) ;; *) printf 'Operação cancelada.\n'; return 130 ;; esac
+  ask answer 'Confirma mover todos os arquivos listados? [1] Mover | [0] Cancelar:'
+  case "$answer" in 1|s|S|sim|SIM) ;; *) printf 'Operação cancelada.\n'; return 130 ;; esac
   src_branch_enc=$(urlencode "$src_branch") || return 1
   dest_branch_enc=$(urlencode "$dest_branch") || return 1
   moved=0; failed=0
@@ -2886,8 +2848,8 @@ copy_local_file() {
   local_simple_name "$target" || { printf 'Nome inválido.\n'; return 1; }
   [[ -f "$dir/$source" && ! -L "$dir/$source" && ! -e "$dest_dir/$target" && ! -L "$dest_dir/$target" ]] || { printf 'Erro: origem inválida ou destino existente.\n'; return 1; }
   printf "Origem: %s\nDestino: %s\n" "$dir/$source" "$dest_dir/$target"
-  printf "Confirma a cópia? (s/n): "; gui_read answer
-  case "$answer" in s|S|sim|SIM) ;; *) return 130;; esac
+  ask answer 'Confirma a cópia? [1] Copiar | [0] Cancelar:'
+  case "$answer" in 1|s|S|sim|SIM) ;; *) return 130;; esac
   python3 - "$dir/$source" "$dest_dir/$target" <<'PY_COPY_LOCAL'
 import os,sys,shutil,stat
 src,dst=sys.argv[1:]
@@ -3449,25 +3411,24 @@ def open_report_file(path,fmt):
     if path.is_symlink() or not path.is_file(): raise OSError("Arquivo de relatório inválido")
     fmt=fmt.casefold()
     gio=shutil.which("gio")
-    if fmt=="html":
-        apps=browser_desktop_applications()
-        if not apps: raise OSError("Nenhum navegador registrado no ambiente gráfico")
-        if not gio: raise OSError("gio não está disponível para iniciar o navegador registrado")
-        info=apps[0]
-    else:
-        mime={"txt":"text/plain","json":"application/json","csv":"text/csv"}.get(fmt)
-        if not mime: raise ValueError("Formato de relatório inválido")
-        info=default_desktop_application(mime)
-        if not gio:
-            opener=shutil.which("xdg-open")
-            if not opener: raise OSError("Não há lançador de arquivos disponível")
-            subprocess.Popen([opener,str(path)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-            return "Aplicativo padrão do sistema"
-        if not info:
-            subprocess.Popen([gio,"open",str(path)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-            return "Aplicativo padrão do sistema"
-    subprocess.Popen([gio,"launch",str(info["path"]),str(path)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-    return info["name"]
+    mime={"txt":"text/plain","json":"application/json","csv":"text/csv","html":"text/html"}.get(fmt)
+    if not mime: raise ValueError("Formato de relatório inválido")
+    candidates=[]
+    if gio and fmt=="html":
+        candidates.extend(([gio,"launch",str(info["path"]),str(path)],info["name"]) for info in browser_desktop_applications())
+    if gio:
+        candidates.append(([gio,"open",str(path)],"Aplicativo padrão do sistema"))
+    opener=shutil.which("xdg-open")
+    if opener: candidates.append(([opener,str(path)],"Aplicativo padrão do sistema"))
+    if not candidates: raise OSError("Não há lançador de arquivos disponível")
+    errors=[]
+    for command,name in candidates:
+        try:
+            subprocess.run(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8,check=True,start_new_session=True)
+            return name
+        except (OSError,subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+    raise OSError("O sistema não conseguiu abrir o relatório: "+("; ".join(errors[-2:]) or "lançador indisponível"))
 
 def redact(value, secret=""):
     text = str(value)
@@ -3928,6 +3889,8 @@ TASKS = {
 'MUDAR pasta / LOGOFF': ('#ca8a04', [(37, 'Mudar diretório local'), (38, 'Trocar usuário GitHub')]),
 }
 assert sorted(n for _c, items in TASKS.values() for n, _l in items) == list(range(1, 39)), "Numeração dos menus deve ser 1..38"
+
+TASK_FLOWS = {1: 'sem perguntas', 2: 'arquivo local ou texto', 3: 'sem perguntas', 4: 'repositório → pasta', 5: 'repositório → branch → pasta', 6: 'repositório', 7: 'repositório', 8: 'repositório → branch', 9: 'repositório', 10: 'arquivo local → repositório → branch → arquivo', 11: 'origem: repositório → pasta → arquivos · destino · confirmar', 12: 'origem: repositório → branch → pasta → arquivos · destino · confirmar', 13: 'origem: repositório → pasta · destino · confirmar', 14: 'origem: repositório → branch → pasta · destino · confirmar', 15: 'arquivo → pasta de destino → nome → confirmar', 16: 'enviar local ou mover remoto → origem → destino → confirmar', 17: 'repositório → branch → arquivo → pasta local', 18: 'arquivo local → repositório → branch → pasta → confirmar', 19: 'URL → pasta local → nome', 20: 'pasta → arquivos → repositório → branch → destino → confirmar', 21: 'repositório → branch → pasta local', 22: 'nome → descrição → visibilidade → confirmar', 23: 'repositório → nome → confirmar', 24: 'repositório → pasta → nome', 25: 'repositório → branch → pasta → nome', 26: 'pasta local → nome → confirmar', 27: 'repositório → novo nome → confirmar', 28: 'repositório → branch → novo nome → confirmar', 29: 'repositório → branch → pasta → novo local → confirmar', 30: 'arquivo → novo nome', 31: 'repositório → confirmar', 32: 'repositório → branch → confirmar', 33: 'repositório → pasta → confirmar', 34: 'repositório → branch → pasta → confirmar', 35: 'repositório → branch → arquivo → confirmar', 36: 'arquivo → confirmar', 37: 'pasta local', 38: 'volta ao login', 'documentation': 'abre no navegador'}
 
 class RoundedButton(tk.Canvas):
   def __init__(self, master, text, command, bg="#ffffff", fg=INK, accent="#d6a51e", height=28, **kwargs):
@@ -4513,42 +4476,49 @@ class App:
       red,green,blue=(int(color[i:i+2],16) for i in (1,3,5))
       return "#202a36" if (red*299+green*587+blue*114)/1000>145 else "#ffffff"
     except (TypeError,ValueError): return "#ffffff"
+  def tab_summary(self):
+    count=len(TASKS[self.selected_category][1])
+    if self.selected_category=="MUDAR pasta / LOGOFF": return f"{count+1} opções ({count} menus + documentação)"
+    return f"{count} opções"
   def show_category_intro(self,parent):
     palette=THEMES[self.theme_name]
     name=self.selected_category
     guides={
       "CONSULTAR":"Veja repositórios, branches, arquivos, commits e informações da conta.",
-      "COMPARAR / MOVER":"Confira diferenças entre versões e mova arquivos entre branches ou pastas.",
-      "ENVIAR ARQUIVOS":"Envie arquivos, baixe conteúdo ou clone repositórios para o diretório local.",
+      "COMPARAR / MOVER":"Compare arquivo local com remoto, copie arquivos locais e mova arquivos entre repositórios, branches e pastas.",
+      "ENVIAR ARQUIVOS":"Envie ou mova arquivos em lote, baixe arquivos e README ou clone repositórios.",
       "CRIAR":"Crie repositórios, branches e pastas locais ou remotas.",
       "RENOMEAR":"Renomeie repositórios, branches, pastas e arquivos locais.",
       "EXCLUIR":"Exclua itens remotos ou mova arquivos locais para a lixeira.",
-      "MUDAR pasta / LOGOFF":"Escolha a pasta local usada pelo programa ou encerre a sessão conectada.",
+      "MUDAR pasta / LOGOFF":"Escolha a pasta local, troque o usuário GitHub ou abra a documentação.",
     }
     description=guides.get(name,"Escolha uma ação para ver os detalhes.")
     accent=self.category_accent(name)
-    card=tk.Frame(parent,bg=palette["panel"],highlightbackground=palette["border"],highlightthickness=1,padx=16,pady=13)
+    card=tk.Frame(parent,bg=palette["panel"],highlightbackground=palette["border"],highlightthickness=1,padx=16,pady=6)
     card.grid(row=0,column=0,sticky="nsew",padx=0,pady=5)
     card.grid_columnconfigure(0,weight=1)
     tk.Frame(card,bg=palette["gold"],height=4).grid(row=0,column=0,sticky="ew",pady=(0,10))
     tk.Label(card,text=self.category_label(name),bg=palette["panel"],fg=palette["text"],font=("DejaVu Sans",20,"bold"),anchor="w").grid(row=1,column=0,sticky="ew")
     description_label=tk.Label(card,text=description,bg=palette["panel"],fg=palette["muted"],font=("DejaVu Sans",11),anchor="w",justify="left",wraplength=1200)
-    description_label.grid(row=2,column=0,sticky="ew",pady=(5,16))
-    tk.Label(card,text="AÇÕES DISPONÍVEIS",bg=palette["panel"],fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="w").grid(row=3,column=0,sticky="ew",pady=(0,7))
+    description_label.grid(row=2,column=0,sticky="ew",pady=(2,6))
+    actions=list(TASKS[name][1])
+    if name=="MUDAR pasta / LOGOFF": actions.append(("documentation","Abrir documentação do programa"))
+    action_count=len(actions)
+    tk.Label(card,text=self.tab_summary().upper(),bg=palette["panel"],fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="w").grid(row=3,column=0,sticky="ew",pady=(0,7))
     action_grid=tk.Frame(card,bg=palette["panel"])
-    action_grid.grid(row=4,column=0,sticky="ew"); action_grid.grid_columnconfigure(0,weight=1)
-    action_labels=[]
-    actions=TASKS[name][1]
-    if name=="MUDAR pasta / LOGOFF": actions=[*actions,("documentation","Abrir documentação do programa")]
-    for index,(_,action_text) in enumerate(actions):
-      action_line=tk.Frame(action_grid,bg=palette["tile"],highlightbackground=palette["border"],highlightthickness=1,padx=5,pady=6)
-      action_line.grid(row=index,column=0,sticky="ew",pady=2)
-      tk.Label(action_line,text=f"{index+1}",bg=palette["gold"],fg="#111827",font=("DejaVu Sans",8,"bold"),padx=3,pady=3).pack(side="left",anchor="n",padx=(0,8))
-      action_label=tk.Label(action_line,text=action_text,bg=palette["tile"],fg=palette["text"],font=("DejaVu Sans",10,"bold"),anchor="w",justify="left",wraplength=0)
-      action_label.pack(side="left",fill="x",expand=True); action_labels.append(action_label)
-    summary_label=tk.Label(card,text=f"Esta aba tem {len(actions)} menus, numerados de 1 a {len(actions)} · selecione um à esquerda para ver os detalhes antes da execução.",bg=palette["info"],fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="w",justify="left",wraplength=1200,padx=10,pady=7)
-    summary_label.grid(row=5,column=0,sticky="ew",pady=(13,0))
-    card.bind("<Configure>",lambda e,labels=(description_label,summary_label):[label.configure(wraplength=max(160,e.width-12)) for label in labels])
+    action_grid.grid(row=4,column=0,sticky="ew")
+    for column in (0,1): action_grid.grid_columnconfigure(column,weight=1,uniform="actions")
+    rows=(action_count+1)//2
+    for index,(task,action_text) in enumerate(actions):
+      action_line=tk.Frame(action_grid,bg=palette["tile"],highlightbackground=palette["border"],highlightthickness=1,padx=6,pady=2)
+      action_line.grid(row=index%rows,column=index//rows,sticky="nsew",padx=3,pady=2); action_line.grid_columnconfigure(1,weight=1)
+      badge=tk.Label(action_line,text=f"{index+1}",bg=palette["gold"],fg="#111827",font=("DejaVu Sans",9,"bold"),width=3,pady=3); badge.grid(row=0,column=0,rowspan=2,sticky="n",padx=(0,8))
+      action_label=tk.Label(action_line,text=action_text,bg=palette["tile"],fg=palette["text"],font=("DejaVu Sans",10,"bold"),anchor="w",justify="left"); action_label.grid(row=0,column=1,sticky="ew")
+      flow_label=tk.Label(action_line,text=TASK_FLOWS[task],bg=palette["tile"],fg=palette["muted"],font=("DejaVu Sans",9),anchor="w",justify="left"); flow_label.grid(row=1,column=1,sticky="ew")
+      action_line.bind("<Configure>",lambda e,labels=(action_label,flow_label):[label.configure(wraplength=max(120,e.width-70)) for label in labels])
+      for widget in (action_line,badge,action_label,flow_label):
+        widget.configure(cursor="hand2"); widget.bind("<Button-1>",lambda e,t=task:self.dispatch_menu_task(t))
+    card.bind("<Configure>",lambda e,labels=(description_label,):[label.configure(wraplength=max(160,e.width-12)) for label in labels])
   def style_folder_tabs(self):
     palette=THEMES[self.theme_name]
     buttons=getattr(self,"tab_buttons",{})
@@ -4606,7 +4576,7 @@ class App:
       identity.grid(row=0,column=0,sticky="nsew",padx=5)
       tk.Frame(identity.content,bg=palette["gold"],height=3,width=30).pack(anchor="center",pady=(0,6))
       tk.Label(identity.content,text="GITHUB WORKSPACE",bg=palette["panel"],fg=palette["accent"],font=("DejaVu Sans",9,"bold"),anchor="center",justify="center").pack(fill="x")
-      tk.Label(identity.content,text=f"{action_count} ações para seus repositórios",bg=palette["panel"],fg=palette["text"],font=("DejaVu Sans",10,"bold"),anchor="w",padx=3).pack(fill="x",pady=(3,0))
+      self.header_count=tk.Label(identity.content,text="",bg=palette["panel"],fg=palette["text"],font=("DejaVu Sans",10,"bold"),anchor="w",padx=3); self.header_count.pack(fill="x",pady=(3,0))
       theme_box=HeaderCard(info,fill=palette["panel"],bg=palette["base"],border="#ffffff",height=88,padding=12,radius=12)
       theme_box.grid(row=0,column=1,sticky="nsew",padx=5)
       tk.Frame(theme_box.content,bg=palette["gold"],height=3,width=30).pack(anchor="center",pady=(0,4))
@@ -4635,10 +4605,12 @@ class App:
       footer.grid(row=2,column=0,sticky="ew",padx=0,pady=(2,4)); footer.grid_columnconfigure(0,weight=1,uniform="footer_info"); footer.grid_columnconfigure(1,weight=2,uniform="footer_info"); footer.grid_columnconfigure(2,weight=2,uniform="footer_info")
       tk.Label(footer,text="GIT-MENU DESKTOP  ·  LICENÇA MIT",bg=palette["tile"],fg=palette["accent"],font=("DejaVu Sans",8,"bold"),anchor="w").grid(row=0,column=0,sticky="ew",padx=(2,8))
       tk.Label(footer,text="© 2026 Everaldo Costa Silva  ·  Gerenciador de repositórios Git e GitHub",bg=palette["tile"],fg=palette["text"],font=("DejaVu Sans",8),anchor="center").grid(row=0,column=1,sticky="ew",padx=8)
-      tk.Label(footer,text=f"{action_count} ações para consultar, organizar e enviar arquivos  ·  Linux / Tkinter",bg=palette["tile"],fg=palette["muted"],font=("DejaVu Sans",8),anchor="e").grid(row=0,column=2,sticky="ew",padx=(8,2))
+      self.footer_count=tk.Label(footer,text="",bg=palette["tile"],fg=palette["muted"],font=("DejaVu Sans",8),anchor="e"); self.footer_count.grid(row=0,column=2,sticky="ew",padx=(8,2))
       tk.Frame(footer,bg=palette["gold"],height=2).grid(row=1,column=0,columnspan=3,sticky="ew",pady=(5,0))
       self.menu_shell_ready=True
     palette=THEMES[self.theme_name]
+    self.header_count.configure(text=f"{self.category_label(self.selected_category)}: {self.tab_summary().split(' (')[0]}")
+    self.footer_count.configure(text=f"{action_count} menus no total  ·  nesta aba: {self.tab_summary()}")
     items=TASKS[self.selected_category][1]
     if self.selected_category=="MUDAR pasta / LOGOFF": items=[*items,("documentation","Abrir documentação do programa")]
     import tkinter.font as tkfont
@@ -4804,17 +4776,21 @@ class App:
     self.output_canvas.bind("<Up>",lambda e:(self.output_canvas.yview_scroll(-1,"units"),"break")[1]); self.output_canvas.bind("<Down>",lambda e:(self.output_canvas.yview_scroll(1,"units"),"break")[1])
     self.root.bind("<Prior>",lambda e:(self.output_canvas.yview_scroll(-1,"pages"),"break")[1]); self.root.bind("<Next>",lambda e:(self.output_canvas.yview_scroll(1,"pages"),"break")[1])
     self.current_output_panel=None; self.output_row=0; self.output_last_field=None; self.pending_prompt=None; self.section_title=""; self.last_selected=""
-    self.nav_active=False; self.nav_widgets=[]; self.nav_numbers=[]; self.nav_items=[]; self.option_widgets=[]; self.choice_generation=0; self.choice_enabled=False
+    self.nav_active=False; self.nav_widgets=[]; self.nav_commands=set(); self.nav_numbers=[]; self.nav_items=[]; self.option_widgets=[]; self.choice_generation=0; self.choice_enabled=False
     prompt_bg=self.output_palette.get("section",palette["tile"])
-    prompt=tk.Frame(view,bg=prompt_bg,highlightbackground=palette["border"],highlightthickness=1,padx=10,pady=8); prompt.grid(row=1,column=0,sticky="ew",pady=(7,0)); prompt.grid_columnconfigure(0,weight=1); self.prompt_panel=prompt; prompt.grid_remove()
-    self.prompt_label=tk.Label(prompt,text="Aguardando entrada…",bg=prompt_bg,fg=self.output_palette["text"],font=("DejaVu Sans",10,"bold"),anchor="w",justify="left",wraplength=1000); self.prompt_label.grid(row=0,column=0,columnspan=2,sticky="ew",pady=(0,5)); prompt.bind("<Configure>",lambda e:self.prompt_label.config(wraplength=max(150,e.width-24)))
-    self.prompt_var=tk.StringVar(); self.prompt_entry=tk.Entry(prompt,textvariable=self.prompt_var,bg=self.output_palette["surface"],fg=self.output_palette["text"],insertbackground=self.output_palette["text"],disabledbackground=self.output_palette["surface"],disabledforeground=self.output_palette["muted"],relief="flat",highlightthickness=1,highlightbackground=self.output_palette["border"],highlightcolor=self.output_palette["accent"]); self.prompt_entry.grid(row=1,column=0,sticky="ew",padx=(0,7),ipady=6); self.prompt_entry.bind("<Return>",lambda e:self.submit_input()); self.prompt_entry.bind("<Up>",lambda e:(self.output_canvas.yview_scroll(-1,"units"),"break")[1]); self.prompt_entry.bind("<Down>",lambda e:(self.output_canvas.yview_scroll(1,"units"),"break")[1])
-    self.send_button=RoundedButton(prompt,"CONTINUAR",self.submit_input,bg="#ec7211",fg="white",accent="#ff9900",height=34,width=112); self.send_button.grid(row=1,column=1)
+    prompt=tk.Frame(view,bg=prompt_bg,highlightbackground=palette["border"],highlightthickness=1,padx=12,pady=9); prompt.grid(row=1,column=0,sticky="ew",pady=(8,0)); prompt.grid_columnconfigure(0,weight=1); self.prompt_panel=prompt; prompt.grid_remove()
+    self.prompt_label=tk.Label(prompt,text="Aguardando entrada…",bg=prompt_bg,fg=self.output_palette["text"],font=("DejaVu Sans",11,"bold"),anchor="w",justify="left",wraplength=1000); self.prompt_label.grid(row=0,column=0,columnspan=2,sticky="ew",pady=(0,6)); prompt.bind("<Configure>",lambda e:self.prompt_label.config(wraplength=max(150,e.width-28)))
+    self.prompt_choice_row=tk.Frame(prompt,bg=prompt_bg); self.prompt_choice_row.grid(row=1,column=0,columnspan=2,sticky="ew",pady=(0,6))
+    self.prompt_var=tk.StringVar(); self.prompt_entry=tk.Entry(prompt,textvariable=self.prompt_var,bg=self.output_palette["surface"],fg=self.output_palette["text"],insertbackground=self.output_palette["text"],disabledbackground=self.output_palette["surface"],disabledforeground=self.output_palette["muted"],relief="flat",highlightthickness=1,highlightbackground=self.output_palette["border"],highlightcolor=self.output_palette["accent"]); self.prompt_entry.grid(row=2,column=0,sticky="ew",padx=(0,7),ipady=7); self.prompt_entry.bind("<Return>",lambda e:self.submit_input()); self.prompt_entry.bind("<Up>",lambda e:(self.output_canvas.yview_scroll(-1,"units"),"break")[1]); self.prompt_entry.bind("<Down>",lambda e:(self.output_canvas.yview_scroll(1,"units"),"break")[1])
+    self.send_button=RoundedButton(prompt,"CONTINUAR",self.submit_input,bg="#ec7211",fg="white",accent="#ff9900",height=36,width=124); self.send_button.grid(row=2,column=1)
     self.prompt_entry.configure(state="disabled"); self.send_button.set_enabled(False); self.send_button.grid_remove()
     footer=tk.Frame(view,bg=self.output_palette["surface"],highlightthickness=0,padx=6,pady=4); footer.grid(row=2,column=0,sticky="ew",pady=(3,2)); footer.grid_remove()
     self.task_footer=footer
-    self.task_status=tk.Label(footer,text="",bg=self.output_palette["surface"],fg=self.output_palette["muted"],font=("DejaVu Sans",9,"bold"))
+    self.task_status=tk.Label(footer,text="",bg=self.output_palette["surface"],fg=self.output_palette["muted"],font=("DejaVu Sans",9,"bold"),anchor="w")
+    self.task_status.pack(side="left",fill="x",expand=True,padx=(7,8))
     self.report_actions=tk.Frame(footer,bg=self.output_palette["surface"]); self.report_actions.pack(side="right"); self.report_buttons={}; self.report_directory=None
+    self.back_button=RoundedButton(self.report_actions,"VOLTAR AO MENU",self.close_task_window,bg=palette["tile"],fg=palette["text"],accent=palette["border"],height=29,width=148)
+    self.back_button.pack(side="left",padx=(0,7))
     self.status=self.task_status; self.root.bind("<Escape>",lambda e:self.close_task_window())
     self.apply_theme(self.menu_body)
     for backend in self.action_rows: self.style_action_row(backend,False)
@@ -4973,10 +4949,11 @@ class App:
     if kind=="nav_begin":
       for widget in self.nav_widgets:
         if widget.winfo_exists(): widget.destroy()
-      self.nav_widgets=[]; self.nav_numbers=[]; self.nav_items=[]; self.option_widgets=[]; self.multi_marker_widgets=[]; self.multi_select_mode=False; self.multi_select_values=set(); self.choice_enabled=False; self.choice_generation+=1; self.nav_active=True
+      self.nav_widgets=[]; self.nav_commands=set(); self.nav_numbers=[]; self.nav_items=[]; self.option_widgets=[]; self.multi_marker_widgets=[]; self.multi_select_mode=False; self.multi_select_values=set(); self.choice_enabled=False; self.choice_generation+=1; self.nav_active=True
       self.output_layout.feed(record); self.output_last_field=None
       return
     if kind=="nav_item":
+      if value.startswith(("Informar","Voltar")): self.nav_commands.add(field)
       self.nav_items.append((field,redact(value,self.token))); return
     if kind=="nav_choices":
       self.nav_numbers=value.split()
@@ -5052,7 +5029,7 @@ class App:
       for number_text,label_text in items:
         self.output_row+=1; bg=self.output_palette.get("row_a" if self.output_row%2 else "row_b","#ffffff" if self.output_row%2 else "#edf3f8")
         border=self.output_palette.get("border","#aab2bb")
-        card=tk.Frame(table,bg=bg,highlightbackground=self.output_palette.get("border","#40556b"),highlightthickness=2,padx=8,pady=5); card.grid(row=self.output_row,column=0,columnspan=2,sticky="ew",pady=(0,14))
+        card=tk.Frame(table,bg=bg,highlightbackground=self.output_palette.get("border","#40556b"),highlightthickness=1,padx=8,pady=4); card.grid(row=self.output_row,column=0,columnspan=2,sticky="ew",pady=(0,5))
         row=card
         row.grid_columnconfigure(1,weight=1)
         badge_bg=self.output_palette.get("badge","#d9e9f7")
@@ -5067,7 +5044,7 @@ class App:
       return
     self.output_row+=1; bg=self.output_palette.get("row_a" if self.output_row%2 else "row_b","#ffffff" if self.output_row%2 else "#edf3f8")
     border=self.output_palette.get("border","#aab2bb")
-    card=tk.Frame(table,bg=bg,highlightbackground=self.output_palette.get("border","#40556b"),highlightthickness=2,padx=8,pady=5); card.grid(row=self.output_row,column=0,columnspan=2,sticky="ew",pady=(0,14))
+    card=tk.Frame(table,bg=bg,highlightbackground=self.output_palette.get("border","#40556b"),highlightthickness=1,padx=8,pady=4); card.grid(row=self.output_row,column=0,columnspan=2,sticky="ew",pady=(0,5))
     row=card
     if number:
       row.grid_columnconfigure(0,weight=0); row.grid_columnconfigure(1,weight=1)
@@ -5084,9 +5061,9 @@ class App:
         row.grid_columnconfigure(0,weight=1); row.grid_columnconfigure(1,weight=0)
         content=tk.Label(row,text=shown,bg=bg,fg=value_color,font=("DejaVu Sans",10),anchor="w",justify="left",wraplength=0,padx=2,pady=5); content.grid(row=0,column=0,columnspan=2,sticky="ew")
       else:
-        row.grid_columnconfigure(0,weight=0,minsize=0); row.grid_columnconfigure(1,weight=1)
+        row.grid_columnconfigure(0,weight=0,minsize=170); row.grid_columnconfigure(1,weight=1)
         label_fg=self.output_palette.get("muted","#465b70")
-        label=tk.Label(row,text=field,bg=self.output_palette.get("section",bg),fg=label_fg,font=("DejaVu Sans",9,"bold"),anchor="nw",justify="left",padx=2,pady=5,wraplength=0); label.grid(row=0,column=0,sticky="nsew")
+        label=tk.Label(row,text=field,bg=self.output_palette.get("section",bg),fg=label_fg,font=("DejaVu Sans",9,"bold"),anchor="nw",justify="left",padx=5,pady=5,width=20,wraplength=0); label.grid(row=0,column=0,sticky="nsew")
         content=tk.Label(row,text=shown,bg=bg,fg=value_color,font=("DejaVu Sans",10),anchor="w",justify="left",wraplength=0,padx=2,pady=5); content.grid(row=0,column=1,sticky="ew")
     if self.nav_active: self.nav_widgets.extend((card,row))
     if field.casefold()=="selecionado": self.last_selected=str(value)
@@ -5104,7 +5081,7 @@ class App:
     if generation!=self.choice_generation or not self.choice_enabled or not self.send_button.enabled: return
     if self.nav_numbers and value.isdigit() and value not in self.nav_numbers: return
     if self.multi_select_mode:
-      if not value.isdigit():
+      if not value.isdigit() or value in self.nav_commands:
         self.submit_choice(value); return
       if value in self.multi_select_values: self.multi_select_values.remove(value)
       else: self.multi_select_values.add(value)
@@ -5117,8 +5094,6 @@ class App:
     self.submit_choice(value)
   def submit_choice(self,value):
     if not self.send_button.enabled: return
-    if value=="1" and self.pending_prompt and self.pending_prompt.startswith("Confirma a exclusão?"):
-      if not messagebox.askyesno("Confirmar exclusão","Excluir definitivamente o item selecionado?",parent=self.task_window,default="no"): return
     self.prompt_var.set(value)
     self.submit_input()
   def show_inline_prompt(self,prompt):
@@ -5127,16 +5102,23 @@ class App:
     if prompt.startswith(("Caminho da pasta","Nome ou trecho")): self.nav_numbers=[]
     self.prompt_label.config(text=redact(prompt,self.token),fg=self.theme_color(GOLD,"text"))
     self.pending_prompt=prompt
-    self.multi_select_mode=prompt.startswith("Arquivos por número")
+    for child in self.prompt_choice_row.winfo_children(): child.destroy()
+    static_choices=re.findall(r"\[([0-9]+|[A-Za-z])\]\s*([^|]+)",prompt)
+    static_choices=[(code.strip(),label.strip().rstrip(":.")) for code,label in static_choices if label.strip()]
+    for code,label in static_choices:
+      choice_label=(code+"  "+label)[:52]
+      button=RoundedButton(self.prompt_choice_row,choice_label,lambda selected=code:self.submit_choice(selected),bg=self.output_palette.get("surface","#111b2b"),fg=self.output_palette.get("text","#ffffff"),accent=self.output_palette.get("border","#7188a0"),height=31,width=max(100,min(270,42+len(choice_label)*7)))
+      button.pack(side="left",padx=(0,6),pady=1)
+    self.multi_select_mode=prompt.startswith("Arquivos por número") or "marcar/desmarcar" in prompt.casefold()
     if self.multi_select_mode:
       self.multi_select_values=set(); self.prompt_var.set("")
       for marker,value in self.multi_marker_widgets:
         if marker.winfo_exists(): marker.configure(text=value,bg=self.output_palette.get("badge","#d9e9f7"),fg=self.output_palette.get("badge_text","#1d5c91"))
-    self.choice_enabled=bool(self.nav_numbers) or any(x in prompt.casefold() for x in ("escolha","selecion","opção","opções"))
-    if prompt.startswith(("Caminho da pasta","Nome ou trecho","Pasta pai:","Confirma","Mover o arquivo para a lixeira","Qual a visibilidade")): self.choice_enabled=False
+    self.choice_enabled=bool(self.nav_numbers or static_choices) or any(x in prompt.casefold() for x in ("escolha","selecion","opção","opções","clique"))
+    if prompt.startswith(("Caminho da pasta","Nome ou trecho","Pasta pai:")) and not static_choices: self.choice_enabled=False
     for widget in self.option_widgets:
       if widget.winfo_exists(): widget.configure(cursor="hand2" if self.choice_enabled else "arrow")
-    self.prompt_entry.configure(state="normal"); self.send_button.set_enabled(True)
+    self.prompt_entry.configure(state="normal"); self.send_button.set_enabled(True); self.send_button.grid()
     if self.task_window.state()!="withdrawn": self.prompt_entry.focus_set()
   def submit_input(self):
     if self.input_queue is None or not self.send_button.enabled: return
@@ -5325,26 +5307,30 @@ class App:
 def show_install_notice(desktop_entry,app_entry):
   palette=THEMES["ModoDark"]
   root=tk.Tk(); root.title("GIT-MENU Desktop | Instalação concluída"); root.configure(bg=palette["base"]); root.resizable(False,False)
-  width,height=720,540; x=max(0,(root.winfo_screenwidth()-width)//2); y=max(0,(root.winfo_screenheight()-height)//2)
+  screen_width,screen_height=root.winfo_screenwidth(),root.winfo_screenheight()
+  width=min(860,max(640,screen_width-80)); height=min(680,max(520,screen_height-80)); x=max(0,(screen_width-width)//2); y=max(0,(screen_height-height)//2)
   root.geometry(f"{width}x{height}+{x}+{y}"); root.attributes("-topmost",True)
   confirmed={"ok":False}
-  shell=tk.Frame(root,bg=palette["base"],highlightbackground=palette["gold"],highlightthickness=2,padx=18,pady=16)
-  shell.pack(fill="both",expand=True,padx=8,pady=8); shell.grid_columnconfigure(0,weight=1)
-  banner=BrandBanner(shell,height=92,github_style=True); banner.theme_name="ModoDark"; banner.compact=True; banner.grid(row=0,column=0,sticky="ew",pady=(0,10))
+  shell=tk.Frame(root,bg=palette["base"],highlightbackground=palette["gold"],highlightthickness=2,padx=22,pady=18)
+  shell.pack(fill="both",expand=True,padx=10,pady=10); shell.grid_columnconfigure(0,weight=1); shell.grid_rowconfigure(2,weight=1)
+  banner=BrandBanner(shell,height=104,github_style=True); banner.theme_name="ModoDark"; banner.compact=True; banner.grid(row=0,column=0,sticky="ew",pady=(0,12))
   summary=tk.Frame(shell,bg=palette["panel"],highlightbackground=palette["border"],highlightthickness=1,padx=14,pady=11)
   summary.grid(row=1,column=0,sticky="ew",pady=(0,8)); summary.grid_columnconfigure(1,weight=1)
   tk.Label(summary,text="✓",bg=palette["good"],fg="#ffffff",font=("Lato",20,"bold"),width=2,height=1).grid(row=0,column=0,rowspan=2,sticky="ns",padx=(0,13))
-  tk.Label(summary,text="INSTALAÇÃO CONCLUÍDA",bg=palette["panel"],fg=palette["gold"],font=("Lato",17,"bold"),anchor="w").grid(row=0,column=1,sticky="ew")
-  tk.Label(summary,text="GIT-MENU Desktop está instalado e pronto para iniciar.",bg=palette["panel"],fg=palette["text"],font=("Noto Sans",10),anchor="w").grid(row=1,column=1,sticky="ew",pady=(3,0))
+  tk.Label(summary,text="INSTALAÇÃO CONCLUÍDA",bg=palette["panel"],fg=palette["gold"],font=("DejaVu Sans",18,"bold"),anchor="w").grid(row=0,column=1,sticky="ew")
+  tk.Label(summary,text="GIT-MENU Desktop está instalado e pronto para iniciar.",bg=palette["panel"],fg=palette["text"],font=("DejaVu Sans",11),anchor="w").grid(row=1,column=1,sticky="ew",pady=(4,0))
   cards=tk.Frame(shell,bg=palette["base"]); cards.grid(row=2,column=0,sticky="ew"); cards.grid_columnconfigure(0,weight=1)
   def info_card(row,number,title,value,detail,accent):
     card=tk.Frame(cards,bg=palette["panel"],highlightbackground=palette["border"],highlightthickness=1,padx=12,pady=9)
     card.grid(row=row,column=0,sticky="ew",pady=4); card.grid_columnconfigure(1,weight=1)
     tk.Label(card,text=number,bg=accent,fg=palette["base"],font=("Lato",10,"bold"),width=3,pady=4).grid(row=0,column=0,rowspan=3,sticky="ns",padx=(0,12))
-    tk.Label(card,text=title.upper(),bg=palette["panel"],fg=accent,font=("Noto Sans",9,"bold"),anchor="w").grid(row=0,column=1,sticky="ew")
-    tk.Label(card,text=value,bg=palette["panel"],fg=palette["text"],font=("Noto Sans",10,"bold"),anchor="w",justify="left",wraplength=620).grid(row=1,column=1,sticky="ew",pady=(2,0))
+    tk.Label(card,text=title.upper(),bg=palette["panel"],fg=accent,font=("DejaVu Sans",9,"bold"),anchor="w").grid(row=0,column=1,sticky="ew")
+    value_label=tk.Label(card,text=value,bg=palette["panel"],fg=palette["text"],font=("DejaVu Sans",10,"bold"),anchor="w",justify="left",wraplength=620)
+    value_label.grid(row=1,column=1,sticky="ew",pady=(2,0))
     if detail:
-      tk.Label(card,text=detail,bg=palette["panel"],fg=palette["muted"],font=("Noto Sans",8),anchor="w",justify="left",wraplength=620).grid(row=2,column=1,sticky="ew",pady=(2,0))
+      detail_label=tk.Label(card,text=detail,bg=palette["panel"],fg=palette["muted"],font=("DejaVu Sans",9),anchor="w",justify="left",wraplength=620)
+      detail_label.grid(row=2,column=1,sticky="ew",pady=(2,0))
+      card.bind("<Configure>",lambda event,labels=(value_label,detail_label):[label.configure(wraplength=max(240,event.width-90)) for label in labels])
   info_card(0,"01","Ícone na Área de Trabalho","Atalho do GIT-MENU Desktop",str(desktop_entry),palette["gold"])
   info_card(1,"02","Menu Iniciar / aplicativos","Desenvolvimento  →  GIT-MENU Desktop",str(app_entry),palette["accent"])
   note=tk.Frame(shell,bg=palette["tile"],highlightbackground=palette["border"],highlightthickness=1,padx=12,pady=8)
@@ -5449,7 +5435,7 @@ find_report_viewer() {
 open_preparation_report() {
   local format=$1 path viewer
   path="$REPORT_DIR/$REPORT_STEM.$format"
-  [[ -n "$DISPLAY$WAYLAND_DISPLAY" ]] || { ui_field 'Aviso' 'Sessão gráfica indisponível'; return 1; }
+  [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || { ui_field 'Aviso' 'Sessão gráfica indisponível'; return 1; }
   [[ -f "$path" && ! -L "$path" ]] || { ui_field 'Aviso' 'Relatório indisponível'; return 1; }
   viewer="$(python3 "$REPORTER" open-report "$path" "$format")" || {
     ui_field 'Aviso' "Não foi possível abrir o relatório $(printf %s "$format" | tr "[:lower:]" "[:upper:]")." "$UI_RED"
@@ -5508,14 +5494,13 @@ if (( reports_ok )) && [[ -t 0 ]]; then
     fi
     ui_line "$choice_prompt" "$UI_YELLOW"
     ui_close
-    if (( UI_TTY )) && [[ ${TERM:-dumb} != dumb ]]; then
-      printf '\033[2A\033[%dG' "$((${#choice_prompt}+3))"
-      IFS= read -r -s choice || { printf '\033[2B\r'; break; }
-      case "$choice" in 1|2|3|4) printf '%s' "$choice";; '') printf 'ENTER';; *) printf '?';; esac
-      printf '\033[2B\r'
+    if (( UI_TTY )); then printf '\033[2A\r\033[%dC' "$((2+${#choice_prompt}))"; else printf '\n'; fi
+    if [[ -r /dev/tty && -w /dev/tty ]]; then
+      IFS= read -r choice </dev/tty || break
     else
       IFS= read -r choice || break
     fi
+    if (( UI_TTY )); then printf '\n'; fi
     case "$choice" in
       1) ui_panel 'ABRIR TXT'; open_preparation_report txt || :; ui_close;;
       2) ui_panel 'ABRIR JSON'; open_preparation_report json || :; ui_close;;
